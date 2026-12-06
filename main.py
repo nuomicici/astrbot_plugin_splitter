@@ -14,11 +14,7 @@ from astrbot.api.star import Context, Star
 
 try:
     from .splitter.config import (
-        apply_advanced_mode_defaults,
-        apply_simple_mode_defaults,
-        get_adv_cfg,
-        get_cfg,
-        get_simple_cfg,
+        convert_config_mode,
         migrate_config,
     )
     from .splitter.proactive import (
@@ -26,6 +22,7 @@ try:
         build_synthetic_result,
         handle_proactive_send,
         install_send_message_patch,
+        uninstall_send_message_patch,
     )
     from .splitter.reply import (
         get_conversation_key,
@@ -54,11 +51,7 @@ try:
     )
 except ImportError:
     from splitter.config import (
-        apply_advanced_mode_defaults,
-        apply_simple_mode_defaults,
-        get_adv_cfg,
-        get_cfg,
-        get_simple_cfg,
+        convert_config_mode,
         migrate_config,
     )
     from splitter.proactive import (
@@ -66,6 +59,7 @@ except ImportError:
         build_synthetic_result,
         handle_proactive_send,
         install_send_message_patch,
+        uninstall_send_message_patch,
     )
     from splitter.reply import (
         get_conversation_key,
@@ -102,16 +96,8 @@ class MessageSplitterPlugin(Star):
         # --- 1. 配置兼容性与迁移逻辑 ---
         migrate_config(self.config)
 
-        # --- 1.5. 模式判定与预设映射 ---
-        self._config_mode = self.config.get("config_mode", "简易模式")
-        self._is_simple_mode = (self._config_mode == "简易模式")
-        self._is_advanced_mode = (self._config_mode == "进阶模式")
-        self._is_pro_mode = (self._config_mode == "专业模式")
-        self._simple_overrides: dict = {}
-        if self._is_simple_mode:
-            self._simple_overrides = apply_simple_mode_defaults(self.config)
-        elif self._is_advanced_mode:
-            self._simple_overrides = apply_advanced_mode_defaults(self.config)
+        # --- 1.5. 模式转换与运行时参数 ---
+        self._effective_config = convert_config_mode(self.config)
 
         # 智能回复：按会话缓存消息 ID，供发送前判断"是否被新消息插嘴"
         self._message_queues: defaultdict = defaultdict(deque)
@@ -127,13 +113,7 @@ class MessageSplitterPlugin(Star):
     # 配置读取快捷方法（委托给 splitter.config 模块）
     # ------------------------------------------------------------------
     def _get_cfg(self, key: str, default: Any = None) -> Any:
-        return get_cfg(self.config, self._is_pro_mode, self._simple_overrides, key, default)
-
-    def _get_simple_cfg(self, key: str, default: Any = None) -> Any:
-        return get_simple_cfg(self.config, key, default)
-
-    def _get_adv_cfg(self, key: str, default: Any = None) -> Any:
-        return get_adv_cfg(self.config, key, default)
+        return self._effective_config.get(key, default)
 
     def _get_processing_lock(self, conv_key: str) -> asyncio.Lock:
         if conv_key not in self._processing_locks:
@@ -160,6 +140,14 @@ class MessageSplitterPlugin(Star):
             logger.info("[Splitter] 主动发送分段已关闭，跳过 send_message 劫持")
             return
         install_send_message_patch(self)
+
+    async def initialize(self) -> None:
+        """重新加载插件时重新安装主动发送拦截。"""
+        await self._on_loaded()
+
+    async def terminate(self) -> None:
+        """热重载/卸载时还原主动发送入口。"""
+        uninstall_send_message_patch(self)
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1000)
     async def on_message(self, event: AstrMessageEvent) -> None:
@@ -222,9 +210,7 @@ class MessageSplitterPlugin(Star):
             return
 
         # --- 1. 基础校验 ---
-        if self._is_simple_mode and not self._get_simple_cfg("enable_split", True):
-            return
-        if self._is_advanced_mode and not self._get_adv_cfg("enable_group_split_adv", True):
+        if not self._get_cfg("enable_passive_split", True):
             return
 
         umo = event.unified_msg_origin
@@ -344,9 +330,6 @@ class MessageSplitterPlugin(Star):
         self, event: AstrMessageEvent, result: Any, is_proactive: bool = False
     ) -> None:
         setattr(result, "__splitter_processed", True)
-        split_mode = self._get_cfg("split_mode", "regex")
-        if self._is_pro_mode:
-            split_mode = "regex"
 
         # --- 2.5. 文本替换 ---
         replace_rules = self._get_cfg("replace_rules", [])
@@ -365,7 +348,7 @@ class MessageSplitterPlugin(Star):
                         comp.text = apply_replace_rules(comp.text, parsed_rules)
 
         # --- 3. 分段前清理 ---
-        if split_mode == "simple":
+        if self._get_cfg("clean_before_mode", "regex") == "items":
             for comp in result.chain:
                 if isinstance(comp, Plain) and comp.text:
                     for item in self._get_cfg("clean_before_items", []):
@@ -384,17 +367,7 @@ class MessageSplitterPlugin(Star):
                 comp.text = comp.text.replace("\u200b \u200b", "__ZWSP_DOUBLE__").replace("\u200b", "__ZWSP_SINGLE__")
 
         # --- 4. 构建分段正则 ---
-        if split_mode == "simple":
-            chars = self._get_cfg("split_chars", ["。", "？", "！", "?", "!", "；", ";", "\n"])
-            processed = []
-            for c in chars:
-                if not c:
-                    continue
-                processed.append(re.escape(str(c).replace("\\n", "\n").replace("\\t", "\t")))
-            processed.sort(key=len, reverse=True)
-            split_pattern = "(?:{})+".format("|".join(processed)) if processed else r"[\n]+"
-        else:
-            split_pattern = self._get_cfg("split_regex", r"[。？！?!\\\n…]+")
+        split_pattern = self._get_cfg("split_regex")
 
         # --- 4.5. 不分段保护词 ---
         no_split_around = [str(w) for w in self._get_cfg("no_split_around", []) if w]
@@ -507,7 +480,7 @@ class MessageSplitterPlugin(Star):
                         comp.text.replace("__ZWSP_DOUBLE__", "\u200b \u200b")
                         .replace("__ZWSP_SINGLE__", "\u200b")
                     )
-                    if split_mode == "simple":
+                    if self._get_cfg("clean_after_mode", "regex") == "items":
                         for item in self._get_cfg("clean_after_items", []):
                             if item:
                                 comp.text = comp.text.replace(item, "")

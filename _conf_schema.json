@@ -1,10 +1,16 @@
 {
   "config_mode": {
     "description": "配置模式",
-    "hint": "「简易模式」只显示几个核心开关，适合新手；「进阶模式」按模块提供列表式配置，无需正则即可微调；「专业模式」使用正则表达式完整控制所有底层参数。切换后请保存并重载插件。",
+    "hint": "「简易模式」只显示核心开关；「进阶模式」提供列表式配置；「专业模式」支持正则和精确参数。切换后先保存并重载插件，重新打开配置页即可看到转换后的参数。",
     "type": "string",
     "options": ["简易模式", "进阶模式", "专业模式"],
     "default": "简易模式"
+  },
+  "mode_conversion_state": {
+    "description": "模式切换状态",
+    "type": "string",
+    "invisible": true,
+    "default": ""
   },
 
   "simple_settings": {

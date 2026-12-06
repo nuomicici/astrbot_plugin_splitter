@@ -18,25 +18,57 @@ def install_send_message_patch(plugin) -> None:
     防止形成无限递归。
     """
     ctx = plugin.context
-    if getattr(ctx, "_splitter_send_patched", False):
+    if getattr(ctx, "_splitter_send_wrapper", None) is not None:
+        ctx._splitter_send_owner = plugin
         return
-    original = ctx.send_message
-    setattr(ctx, "_splitter_original_send_message", original)
-    setattr(ctx, "_splitter_send_patched", True)
+    if getattr(ctx, "_splitter_send_patched", False):
+        # An older version's wrapper captures its instance directly. Replace it
+        # only when it is still outermost; leave other plugins' wrappers alone.
+        current = ctx.send_message
+        if (
+            getattr(current, "__module__", None) != __name__
+            or getattr(current, "__qualname__", None)
+            != "install_send_message_patch.<locals>.patched_send_message"
+        ):
+            logger.warning("[Splitter] 检测到旧版主动分段拦截器，请重启 AstrBot 以应用新配置")
+            return
+        original = ctx._splitter_original_send_message
+    else:
+        original = ctx.send_message
+    ctx._splitter_original_send_message = original
+    ctx._splitter_send_owner = plugin
 
     async def patched_send_message(session, message_chain):
-        if plugin._proactive_inhibit.get():
+        owner = None
+        if getattr(ctx, "_splitter_send_wrapper", None) is patched_send_message:
+            owner = ctx._splitter_send_owner
+        if owner is None or owner._proactive_inhibit.get():
             return await original(session, message_chain)
         try:
-            handled = await handle_proactive_send(plugin, session, message_chain)
+            handled = await handle_proactive_send(owner, session, message_chain)
             if handled:
                 return True
         except Exception:
             logger.error("[Splitter] 主动发送分段失败，回退原发送", exc_info=True)
         return await original(session, message_chain)
 
+    ctx._splitter_send_wrapper = patched_send_message
+    ctx._splitter_send_patched = True
     ctx.send_message = patched_send_message
     logger.info("[Splitter] 已劫持 Context.send_message，启用主动发送分段")
+
+
+def uninstall_send_message_patch(plugin) -> None:
+    """重载或禁用时解除旧实例；外层还有其他拦截器时只停用本层。"""
+    ctx = plugin.context
+    if getattr(ctx, "_splitter_send_owner", None) is not plugin:
+        return
+    ctx._splitter_send_owner = None
+    if ctx.send_message is ctx._splitter_send_wrapper:
+        ctx.send_message = ctx._splitter_original_send_message
+        del ctx._splitter_send_wrapper
+        del ctx._splitter_send_patched
+        del ctx._splitter_original_send_message
 
 
 async def handle_proactive_send(plugin, session, message_chain) -> bool:

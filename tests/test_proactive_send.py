@@ -1,8 +1,11 @@
-import asyncio
+import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, patch
 
+from astrbot.api import AstrBotConfig
 from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Plain
 
@@ -17,32 +20,18 @@ class ProactiveSendTests(unittest.IsolatedAsyncioTestCase):
     """
 
     def _make_plugin(self, enable_proactive=True):
-        plugin = MessageSplitterPlugin.__new__(MessageSplitterPlugin)
-        plugin._is_simple_mode = False
-        plugin._is_advanced_mode = False
-        plugin._is_pro_mode = True
-
-        def fake_get_cfg(key, default=None):
-            if key == "enable_proactive_split":
-                return enable_proactive
-            return default
-
-        plugin._get_cfg = fake_get_cfg
-        plugin._is_model_generated_reply = lambda event, result: True
-        plugin._get_processing_lock = lambda key: asyncio.Lock()
-        plugin._proactive_inhibit = asyncio.ContextVar(
-            "__splitter_proactive_inhibit", default=False
-        )
-        # 记录原始 send_message 调用
-        sent_chains = []
-        original_send = AsyncMock(side_effect=lambda umo, mc: sent_chains.append(mc))
+        original_send = AsyncMock()
         ctx = SimpleNamespace(send_message=original_send)
-        plugin.context = ctx
-        return plugin, original_send, sent_chains
+        plugin = MessageSplitterPlugin(ctx, {
+            "config_mode": "专业模式",
+            "basic_settings": {"enable_proactive_split": enable_proactive},
+            "delay_settings": {"delay_strategy": "fixed", "fixed_delay": 0},
+        })
+        return plugin, original_send
 
     async def test_send_message_patched_on_loaded_when_enabled(self):
-        plugin, original_send, _ = self._make_plugin(enable_proactive=True)
-        plugin._on_loaded()
+        plugin, _ = self._make_plugin(enable_proactive=True)
+        await plugin._on_loaded()
         # 劫持后 context.send_message 已被替换，且原始实现已保存
         self.assertTrue(getattr(plugin.context, "_splitter_send_patched", False))
         self.assertTrue(
@@ -50,64 +39,21 @@ class ProactiveSendTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_send_message_not_patched_when_disabled(self):
-        plugin, original_send, _ = self._make_plugin(enable_proactive=False)
-        plugin._on_loaded()
+        plugin, original_send = self._make_plugin(enable_proactive=False)
+        await plugin._on_loaded()
         self.assertFalse(getattr(plugin.context, "_splitter_send_patched", False))
         # send_message 仍为原始引用
         self.assertIs(plugin.context.send_message, original_send)
 
-    async def test_patched_send_message_splits_long_text(self):
-        plugin, original_send, sent_chains = self._make_plugin(enable_proactive=True)
-        # 让 _do_split_and_send 直接走真实切分（不 mock），但阻止 TTS 与发送
-        plugin._will_use_framework_tts = AsyncMock(return_value=False)
-        plugin._process_tts_for_segment = AsyncMock(side_effect=lambda e, s: s)
-        plugin._mark_bot_reply = MagicMock()
-
-        # 直接走切分+发送：构造一个长文本，验证被拆成多段调用原始 send_message
+    async def test_proactive_result_sends_all_segments(self):
+        plugin, original_send = self._make_plugin(enable_proactive=True)
         long_text = "第一句。第二句。第三句。第四句。"
-        mc = MessageChain(chain=[Plain(long_text)])
 
-        # 调用 _do_split_and_send 的主动分支
         syn_event = SimpleNamespace(
-            unified_msg_origin="aiocqhttp:GROUP_MESSAGE:100",
+            unified_msg_origin="aiocqhttp:GroupMessage:100",
             message_obj=SimpleNamespace(message_id="", group_id="100"),
         )
         syn_result = SimpleNamespace(chain=[Plain(long_text)])
-        # 设置 result_content_type 让 _is_model_generated_reply 一致
-        syn_result.result_content_type = None
-        syn_result.is_model_result = lambda: False
-        syn_result.is_llm_result = lambda: False
-
-        # 需要让 _get_cfg 在切分阶段返回合理默认值
-        def get_cfg(key, default=None):
-            vals = {
-                "enable_proactive_split": True,
-                "split_mode": "simple",
-                "split_chars": ["。", "？", "！", "?", "!", "；", ";", "\n"],
-                "enable_smart_split": True,
-                "balanced_split_mode": False,
-                "max_segments": 7,
-                "min_segment_length": 0,
-                "enable_reply": True,
-                "enable_smart_reply": False,
-                "image_strategy": "单独",
-                "at_strategy": "跟随下段",
-                "face_strategy": "嵌入",
-                "other_media_strategy": "跟随下段",
-                "trim_segment_edge_blank_lines": True,
-                "max_length_no_split": 0,
-                "max_length_to_disable": 0,
-                "no_split_around": [],
-                "clean_before_items": [],
-                "clean_after_items": [],
-                "replace_rules": [],
-                "enable_tts_for_segments": False,
-                "clean_before_regex": "",
-                "clean_after_regex": "",
-            }
-            return vals.get(key, default)
-
-        plugin._get_cfg = get_cfg
 
         await plugin._do_split_and_send(syn_event, syn_result, is_proactive=True)
 
@@ -118,8 +64,8 @@ class ProactiveSendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_patched_send_message_reentry_guard(self):
         """分段内部回调原始 send_message 时不应再次进入拦截逻辑。"""
-        plugin, original_send, _ = self._make_plugin(enable_proactive=True)
-        plugin._on_loaded()
+        plugin, original_send = self._make_plugin(enable_proactive=True)
+        await plugin._on_loaded()
         patched = plugin.context.send_message
 
         # 模拟分段内部发送：设置 inhibiting 标记后调用 patched
@@ -131,6 +77,75 @@ class ProactiveSendTests(unittest.IsolatedAsyncioTestCase):
 
         # 应直接调用 original_send 一次，且 _handle_proactive_send 未被触发
         self.assertEqual(original_send.await_count, 1)
+
+    async def test_hot_reload_uses_new_instance_then_disables_interception(self):
+        old, original = self._make_plugin()
+        ctx = old.context
+        await old.initialize()
+        first_wrapper = ctx.send_message
+        await old.terminate()
+        self.assertIs(ctx.send_message, original)
+
+        new = MessageSplitterPlugin(ctx, {"config_mode": "进阶模式"})
+        await new.initialize()
+        self.assertIsNot(ctx.send_message, first_wrapper)
+        await old.terminate()
+        chain = MessageChain(chain=[Plain("测试")])
+        with patch("splitter.proactive.handle_proactive_send", new_callable=AsyncMock) as handle:
+            handle.return_value = True
+            self.assertTrue(await ctx.send_message("test:FriendMessage:1", chain))
+            handle.assert_awaited_once_with(new, "test:FriendMessage:1", chain)
+
+        await new.terminate()
+        disabled = MessageSplitterPlugin(ctx, {
+            "config_mode": "简易模式",
+            "simple_settings": {"enable_proactive_split_simple": False},
+        })
+        await disabled.initialize()
+        self.assertIs(ctx.send_message, original)
+
+    async def test_switch_preserves_sent_segments_and_intervals_after_sdk_reload(self):
+        schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        with TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "splitter_config.json")
+            config = AstrBotConfig(config_path=path, schema=schema)
+            config["config_mode"] = "专业模式"
+            config["split_settings"].update(split_regex=r"作结束\|{1,2}", enable_smart_split=False)
+            config["clean_settings"].update(clean_before_regex=r"<hide>.*?</hide>", clean_after_regex=r"\[尾注\]")
+            config["delay_settings"].update(delay_strategy="fixed", fixed_delay=1.27)
+            config.save_config()
+
+            async def send_with(loaded_config):
+                send = AsyncMock()
+                plugin = MessageSplitterPlugin(SimpleNamespace(send_message=send), loaded_config)
+                event = SimpleNamespace(
+                    unified_msg_origin="test:FriendMessage:1",
+                    message_obj=SimpleNamespace(message_id="", group_id=None),
+                )
+                result = SimpleNamespace(
+                    chain=[Plain("首段[尾注]作结束|<hide>暂不展示</hide>次段作结束|末段")]
+                )
+                with patch("main.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                    await plugin._do_split_and_send(event, result, is_proactive=True)
+                self.assertEqual(result.chain, [])
+                return (
+                    ["".join(part.text for part in c.args[1].chain) for c in send.await_args_list],
+                    [c.args[0] for c in sleep.await_args_list],
+                )
+
+            baseline = await send_with(config)
+            self.assertEqual(len(baseline[0]), 3)
+            self.assertEqual(baseline[1], [1.27, 1.27])
+            self.assertNotIn("暂不展示", "".join(baseline[0]))
+            self.assertNotIn("[尾注]", "".join(baseline[0]))
+            for mode in ("简易模式", "进阶模式", "专业模式"):
+                with self.subTest(mode=mode):
+                    saved = AstrBotConfig(config_path=path, schema=schema)
+                    saved["config_mode"] = mode
+                    saved.save_config()
+                    self.assertEqual(await send_with(AstrBotConfig(config_path=path, schema=schema)), baseline)
+                    self.assertEqual(await send_with(AstrBotConfig(config_path=path, schema=schema)), baseline)
 
 
 if __name__ == "__main__":

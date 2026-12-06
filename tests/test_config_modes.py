@@ -1,19 +1,11 @@
 import json
 import os
-import sys
 import unittest
-from unittest.mock import MagicMock
-
-# 模拟 astrbot.api.logger 依赖以允许独立单元测试运行
-if "astrbot.api" not in sys.modules:
-    mock_api = MagicMock()
-    mock_api.logger = MagicMock()
-    sys.modules["astrbot"] = MagicMock()
-    sys.modules["astrbot.api"] = mock_api
 
 from splitter.config import (
     apply_advanced_mode_defaults,
     apply_simple_mode_defaults,
+    convert_config_mode,
     get_adv_cfg,
     get_cfg,
     get_simple_cfg,
@@ -176,6 +168,100 @@ class ConfigModesTests(unittest.TestCase):
         self.assertTrue(get_cfg(config, is_pro_mode=True, simple_overrides={}, key="enable_group_split"))
         self.assertFalse(get_cfg(config, is_pro_mode=True, simple_overrides={}, key="enable_tts_for_segments"))
         self.assertEqual(get_cfg(config, is_pro_mode=True, simple_overrides={}, key="split_regex"), r"[。？！]+")
+
+    def test_mode_conversion_projects_common_settings_and_preserves_unmapped_runtime_values(self):
+        config = {
+            "config_mode": "简易模式",
+            "simple_settings": {"max_segments_simple": 4, "send_speed": "慢速", "enable_split": False},
+            "adv_basic_settings": {}, "adv_split_settings": {}, "adv_delay_settings": {},
+            "basic_settings": {}, "split_settings": {}, "delay_settings": {},
+        }
+        original = convert_config_mode(config)
+        config["config_mode"] = "进阶模式"
+        overrides = convert_config_mode(config)
+        self.assertEqual(config["adv_split_settings"]["max_segments_adv"], 4)
+        self.assertEqual(config["adv_delay_settings"]["send_speed_adv"], "慢速")
+        self.assertFalse(config["adv_basic_settings"]["enable_group_split_adv"])
+        self.assertFalse(overrides["enable_passive_split"])
+        self.assertEqual(original, overrides)
+
+    def test_mode_conversion_survives_restart_and_target_edit_drops_only_matching_override(self):
+        config = {
+            "config_mode": "专业模式", "basic_settings": {"enable_group_split": False},
+            "split_settings": {"max_segments": 9}, "delay_settings": {"fixed_delay": 2.5, "delay_strategy": "fixed"},
+            "simple_settings": {}, "adv_basic_settings": {}, "adv_split_settings": {}, "adv_delay_settings": {},
+        }
+        convert_config_mode(config)
+        config["config_mode"] = "进阶模式"
+        first = convert_config_mode(config)
+        config = json.loads(json.dumps(config))
+        second = convert_config_mode(config)
+        self.assertEqual(config["adv_split_settings"]["max_segments_adv"], 9)
+        self.assertEqual(first, second)
+        self.assertTrue(second["enable_passive_split"])
+        config["adv_split_settings"]["max_segments_adv"] = 3
+        config["adv_delay_settings"]["send_speed_adv"] = "快速"
+        third = convert_config_mode(config)
+        self.assertEqual(third["max_segments"], 3)
+        self.assertEqual(third["fixed_delay"], 0.3)
+        self.assertTrue(third["enable_passive_split"])
+
+    def test_switch_from_advanced_to_pro_projects_literal_rules_and_honors_new_edits(self):
+        config = {
+            "config_mode": "进阶模式",
+            "adv_split_settings": {"split_chars_adv": ["。", "|", r"\n"]},
+            "adv_clean_settings": {"clean_before_items_adv": ["X", "ab"], "clean_after_items_adv": ["[注]"]},
+        }
+        original = convert_config_mode(config)
+        config["config_mode"] = "专业模式"
+        self.assertEqual(convert_config_mode(config), original)
+        self.assertEqual(config["split_settings"]["split_regex"], original["split_regex"])
+        self.assertEqual(config["clean_settings"]["clean_before_regex"], "X|ab")
+        self.assertEqual(config["clean_settings"]["clean_after_regex"], r"\[注\]")
+        config["split_settings"]["split_regex"] = r"[!?]+"
+        config["clean_settings"]["clean_before_regex"] = "PREFIX"
+        edited = convert_config_mode(config)
+        self.assertEqual(edited["split_regex"], r"[!?]+")
+        self.assertEqual(edited["clean_before_mode"], "regex")
+        self.assertEqual(edited["clean_after_mode"], "items")
+        config["config_mode"] = "进阶模式"
+        self.assertEqual(convert_config_mode(config), edited)
+        self.assertEqual(config["adv_split_settings"]["split_chars_adv"], ["!", "?"])
+        self.assertEqual(config["adv_clean_settings"]["clean_before_items_adv"], ["PREFIX"])
+
+    def test_invalid_mode_marker_seeds_selected_mode_without_overwriting_groups(self):
+        config = {
+            "config_mode": "专业模式",
+            "mode_conversion_state": '{"version":1,"mode":[],"carry":{}}',
+            "split_settings": {"max_segments": 11},
+        }
+        self.assertEqual(convert_config_mode(config)["max_segments"], 11)
+        self.assertEqual(json.loads(config["mode_conversion_state"])["mode"], "专业模式")
+
+    def test_all_direct_switches_and_roundtrips_preserve_effective_parameters(self):
+        modes = ("简易模式", "进阶模式", "专业模式")
+        for source in modes:
+            for target in modes:
+                if source == target:
+                    continue
+                with self.subTest(source=source, target=target):
+                    config = {
+                        "config_mode": source,
+                        "simple_settings": {"image_handling": "跟文字一起", "max_segments_simple": 4},
+                        "adv_clean_settings": {"clean_before_items_adv": ["X", "ab"]},
+                        "adv_delay_settings": {"send_speed_adv": "慢速"},
+                        "basic_settings": {"conversation_whitelist": ["test:FriendMessage:1"]},
+                        "split_settings": {"split_regex": r"\.\.\.+", "no_split_around": ["例外"]},
+                        "delay_settings": {"delay_strategy": "log", "log_factor": 1.7},
+                    }
+                    before = convert_config_mode(config)
+                    config["config_mode"] = target
+                    self.assertEqual(convert_config_mode(config), before)
+                    restarted = json.loads(json.dumps(config))
+                    self.assertEqual(convert_config_mode(restarted), before)
+                    self.assertEqual(restarted, config)
+                    restarted["config_mode"] = source
+                    self.assertEqual(convert_config_mode(restarted), before)
 
 
 if __name__ == "__main__":
