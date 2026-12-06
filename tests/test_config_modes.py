@@ -1,8 +1,13 @@
 import json
 import os
+from tempfile import TemporaryDirectory
 import unittest
+from pathlib import Path
 
+from astrbot.api import AstrBotConfig
 from splitter.config import (
+    CONFIG_PATHS,
+    RESET_MODE_DEFAULTS,
     apply_advanced_mode_defaults,
     apply_simple_mode_defaults,
     convert_config_mode,
@@ -11,6 +16,19 @@ from splitter.config import (
     get_simple_cfg,
     migrate_config,
 )
+
+
+def _schema_object_defaults(group_schema):
+    def value_for(item):
+        if "default" in item:
+            return json.loads(json.dumps(item["default"]))
+        if item.get("type") == "object":
+            return {key: value_for(value) for key, value in item.get("items", {}).items()}
+        if item.get("type") == "template_list":
+            return []
+        return None
+
+    return {key: value_for(item) for key, item in group_schema["items"].items()}
 
 
 class ConfigModesTests(unittest.TestCase):
@@ -22,6 +40,8 @@ class ConfigModesTests(unittest.TestCase):
     def test_schema_structure(self):
         """验证 Schema 的顶层键与模式条件绑定"""
         self.assertIn("config_mode", self.schema)
+        self.assertEqual(self.schema["config_mode"]["default"], RESET_MODE_DEFAULTS)
+        self.assertIn(RESET_MODE_DEFAULTS, self.schema["config_mode"]["options"])
         self.assertIn("simple_settings", self.schema)
         self.assertIn("adv_basic_settings", self.schema)
         self.assertIn("adv_split_settings", self.schema)
@@ -262,6 +282,143 @@ class ConfigModesTests(unittest.TestCase):
                     self.assertEqual(restarted, config)
                     restarted["config_mode"] = source
                     self.assertEqual(convert_config_mode(restarted), before)
+
+    def test_restore_default_action_resets_only_last_saved_mode_groups(self):
+        mode_groups = {
+            mode: {group for group, _field in paths.values()}
+            for mode, paths in CONFIG_PATHS.items()
+        }
+        all_mode_groups = set().union(*mode_groups.values())
+        for mode in CONFIG_PATHS:
+            with self.subTest(mode=mode), TemporaryDirectory() as tmp:
+                path = str(Path(tmp) / "splitter_config.json")
+                config = AstrBotConfig(config_path=path, schema=self.schema)
+                config["config_mode"] = mode
+                convert_config_mode(config)
+                before = convert_config_mode(config)
+
+                for group in all_mode_groups:
+                    if group in mode_groups[mode]:
+                        config[group] = {"user_value": ["remove me"]}
+                    else:
+                        config[group] = {"keep_value": ["untouched"]}
+                config["config_mode"] = RESET_MODE_DEFAULTS
+                reset = convert_config_mode(config)
+
+                self.assertEqual(config["config_mode"], mode)
+                self.assertEqual(reset, before)
+                for group in mode_groups[mode]:
+                    self.assertEqual(
+                        {
+                            **_schema_object_defaults(self.schema[group]),
+                            "user_value": ["remove me"],
+                        },
+                        config[group],
+                    )
+                for group in all_mode_groups - mode_groups[mode]:
+                    self.assertEqual(config[group], {"keep_value": ["untouched"]})
+                state = json.loads(config["mode_conversion_state"])
+                self.assertTrue(state["defaults_isolated"])
+                self.assertEqual(state["carry"], {})
+
+                # The reset persists the selected mode, not the one-shot action.
+                reloaded = AstrBotConfig(config_path=path, schema=self.schema)
+                self.assertEqual(reloaded["config_mode"], mode)
+                self.assertEqual(convert_config_mode(reloaded), before)
+                self.assertEqual(json.loads(reloaded["mode_conversion_state"])["carry"], {})
+
+                # A user can edit this mode after reset; the next reload must not reset again.
+                edit_group, edit_key = {
+                    "简易模式": ("simple_settings", "max_segments_simple"),
+                    "进阶模式": ("adv_split_settings", "max_segments_adv"),
+                    "专业模式": ("split_settings", "max_segments"),
+                }[mode]
+                reloaded[edit_group][edit_key] = 4
+                reloaded.save_config()
+                changed = AstrBotConfig(config_path=path, schema=self.schema)
+                self.assertEqual(convert_config_mode(changed)["max_segments"], 4)
+
+    def test_schema_default_action_bootstraps_simple_without_clearing_legacy_data(self):
+        with TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "splitter_config.json")
+            config = AstrBotConfig(config_path=path, schema=self.schema)
+            self.assertEqual(config["config_mode"], RESET_MODE_DEFAULTS)
+            config["basic_settings"]["conversation_whitelist"] = ["legacy"]
+            config.save_config()
+
+            effective = convert_config_mode(config)
+            self.assertEqual(config["config_mode"], "简易模式")
+            self.assertEqual(effective["conversation_whitelist"], ["legacy"])
+            self.assertFalse(json.loads(config["mode_conversion_state"])["defaults_isolated"])
+            reloaded = AstrBotConfig(config_path=path, schema=self.schema)
+            self.assertEqual(reloaded["config_mode"], "简易模式")
+            self.assertEqual(convert_config_mode(reloaded)["conversation_whitelist"], ["legacy"])
+
+    def test_reset_without_valid_marker_preserves_legacy_groups_and_resolves_simple(self):
+        config = {
+            "config_mode": RESET_MODE_DEFAULTS,
+            "mode_conversion_state": '{"version":1,"mode":[],"carry":{}}',
+            "basic_settings": {"conversation_whitelist": ["legacy"]},
+            "adv_basic_settings": {"enable_group_split_adv": False},
+        }
+        effective = convert_config_mode(config)
+        self.assertEqual(config["config_mode"], "简易模式")
+        self.assertEqual(config["basic_settings"]["conversation_whitelist"], ["legacy"])
+        self.assertEqual(config["adv_basic_settings"]["enable_group_split_adv"], False)
+        self.assertEqual(effective["conversation_whitelist"], ["legacy"])
+        self.assertEqual(json.loads(config["mode_conversion_state"])["mode"], "简易模式")
+        self.assertFalse(json.loads(config["mode_conversion_state"])["defaults_isolated"])
+
+        config["config_mode"] = RESET_MODE_DEFAULTS
+        config["mode_conversion_state"] = "[]"
+        effective = convert_config_mode(config)
+        self.assertEqual(config["config_mode"], "简易模式")
+        self.assertEqual(effective["conversation_whitelist"], ["legacy"])
+        self.assertFalse(json.loads(config["mode_conversion_state"])["defaults_isolated"])
+
+    def test_normal_mode_switch_after_reset_uses_defaults_without_stale_inactive_groups(self):
+        config = {
+            "config_mode": "进阶模式",
+            "adv_split_settings": {"max_segments_adv": 2},
+            "basic_settings": {"conversation_whitelist": ["stale"]},
+            "simple_settings": {"max_segments_simple": 1},
+        }
+        convert_config_mode(config)
+        config["config_mode"] = RESET_MODE_DEFAULTS
+        reset = convert_config_mode(config)
+        self.assertEqual(config["adv_split_settings"]["max_segments_adv"], 7)
+        self.assertEqual(reset["max_segments"], 7)
+        self.assertEqual(reset["conversation_whitelist"], [])
+        config["config_mode"] = "专业模式"
+        switched = convert_config_mode(config)
+        self.assertEqual(switched["max_segments"], reset["max_segments"])
+        self.assertEqual(switched["conversation_whitelist"], reset["conversation_whitelist"])
+
+    def test_malformed_marker_does_not_supply_carry_or_isolation(self):
+        for marker in (
+            "[]", "null", "42",
+            '{"version":1,"mode":[],"defaults_isolated":true,"carry":{"split_scope":["all",null]}}',
+        ):
+            with self.subTest(marker=marker):
+                config = {
+                    "config_mode": "简易模式",
+                    "mode_conversion_state": marker,
+                    "basic_settings": {"conversation_whitelist": ["legacy"]},
+                }
+                result = convert_config_mode(config)
+                self.assertEqual(result["split_scope"], "llm_only")
+                self.assertEqual(result["conversation_whitelist"], ["legacy"])
+
+    def test_reset_ignores_legacy_clean_rules_without_deleting_them(self):
+        config = {
+            "config_mode": "简易模式",
+            "clean_settings": {"clean_after_items": ["legacy"]},
+        }
+        self.assertEqual(convert_config_mode(config)["clean_after_items"], ["legacy"])
+        config["config_mode"] = RESET_MODE_DEFAULTS
+        self.assertEqual(convert_config_mode(config)["clean_after_items"], [])
+        self.assertEqual(config["clean_settings"]["clean_after_items"], ["legacy"])
+        self.assertEqual(convert_config_mode(json.loads(json.dumps(config)))["clean_after_items"], [])
 
 
 if __name__ == "__main__":

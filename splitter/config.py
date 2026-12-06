@@ -3,6 +3,7 @@
 import json
 import re
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
@@ -10,6 +11,7 @@ from astrbot.api import logger
 
 MODE_STATE_KEY = "mode_conversion_state"
 MODE_STATE_VERSION = 1
+RESET_MODE_DEFAULTS = "恢复当前模式默认规则"
 CONFIG_PATHS = {
     "简易模式": {
         "enable_group_split": ("simple_settings", "enable_split"),
@@ -91,7 +93,55 @@ def _printable_regex(pattern: str) -> str:
     return pattern.replace("\\\n", r"\n").replace("\\\t", r"\t")
 
 
-def _native_values(config: dict, mode: str) -> dict:
+def _mode_scoped_config(config: dict, mode: str) -> dict:
+    """隔离恢复默认后的当前模式，防止其他模式遗留配置覆盖其预设。"""
+    scoped = {}
+    for group, field in CONFIG_PATHS[mode].values():
+        values = config.get(group)
+        if isinstance(values, dict) and field in values:
+            scoped.setdefault(group, {})[field] = values[field]
+    return scoped
+
+
+def _schema_group_defaults(group_schema: dict) -> dict:
+    """展开 AstrBot object 分组的 schema 默认值，避免硬编码第二份配置。"""
+    def value_for(item: dict) -> Any:
+        if "default" in item:
+            return deepcopy(item["default"])
+        if item.get("type") == "object":
+            return {key: value_for(value) for key, value in item.get("items", {}).items()}
+        if item.get("type") == "template_list":
+            return []
+        return None
+
+    return {
+        key: value_for(item)
+        for key, item in group_schema.get("items", {}).items()
+    }
+
+
+def _reset_mode_settings(config: dict, mode: str) -> None:
+    schema = getattr(config, "schema", None)
+    if not isinstance(schema, dict):
+        schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+        with schema_path.open(encoding="utf-8") as file:
+            schema = json.load(file)
+
+    expected_condition = {"config_mode": mode}
+    for key, group_schema in schema.items():
+        if group_schema.get("condition") != expected_condition:
+            continue
+        defaults = _schema_group_defaults(group_schema)
+        current = config.get(key)
+        if isinstance(current, dict):
+            current.update(defaults)
+        else:
+            config[key] = defaults
+
+
+def _native_values(config: dict, mode: str, isolated: bool = False) -> dict:
+    if isolated:
+        config = _mode_scoped_config(config, mode)
     is_pro = mode == "专业模式"
     presets = {}
     if mode == "简易模式":
@@ -200,20 +250,33 @@ def _active_carry(config: dict, mode: str, carry: dict, native: dict) -> dict:
 
 
 def convert_config_mode(config: dict) -> dict:
-    """返回当前生效参数；切换时写回可编辑项，保留无法等价显示的原始行为。"""
-    mode = config.get("config_mode", "简易模式")
-    if not isinstance(mode, str) or mode not in CONFIG_PATHS:
-        mode = "简易模式"
+    """返回当前生效参数，按需转换模式或恢复当前模式的默认规则。"""
+    selection = config.get("config_mode", "简易模式")
     raw = config.get(MODE_STATE_KEY, "")
     try:
         state = json.loads(raw) if isinstance(raw, str) else {}
     except ValueError:
         state = {}
-    old_mode = state.get("mode") if isinstance(state, dict) and state.get("version") == MODE_STATE_VERSION else None
-    if not isinstance(old_mode, str) or old_mode not in CONFIG_PATHS:
-        old_mode, state = mode, {}
-    carry = state.get("carry", {})
-    native = _native_values(config, old_mode)
+    valid_state = isinstance(state, dict) and state.get("version") == MODE_STATE_VERSION
+    saved_mode = state.get("mode") if valid_state else None
+    saved_mode = saved_mode if isinstance(saved_mode, str) and saved_mode in CONFIG_PATHS else None
+    if saved_mode is None:
+        state = {}
+
+    if selection == RESET_MODE_DEFAULTS:
+        mode = saved_mode or "简易模式"
+        if saved_mode:
+            _reset_mode_settings(config, mode)
+        old_mode, isolated, carry = mode, saved_mode is not None, {}
+    else:
+        mode = selection if isinstance(selection, str) and selection in CONFIG_PATHS else "简易模式"
+        old_mode = saved_mode or mode
+        isolated = state.get("defaults_isolated") is True
+        carry = state.get("carry", {})
+
+    if mode != selection:
+        config["config_mode"] = mode
+    native = _native_values(config, old_mode, isolated=isolated)
     active = _active_carry(config, old_mode, carry, native) if isinstance(carry, dict) else {}
     effective = {**native, **{key: entry[0] for key, entry in active.items()}}
     if mode != old_mode:
@@ -224,10 +287,15 @@ def convert_config_mode(config: dict) -> dict:
             for key, value in effective.items() if value != native[key]
         }
     serialized = json.dumps(
-        {"version": MODE_STATE_VERSION, "mode": mode, "carry": active},
+        {
+            "version": MODE_STATE_VERSION,
+            "mode": mode,
+            "carry": active,
+            "defaults_isolated": isolated and mode == old_mode,
+        },
         ensure_ascii=False, separators=(",", ":"), sort_keys=True,
     )
-    if serialized != raw:
+    if serialized != raw or mode != selection:
         config[MODE_STATE_KEY] = serialized
         saver = getattr(config, "save_config", None)
         if callable(saver):
