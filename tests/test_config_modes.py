@@ -41,7 +41,11 @@ class ConfigModesTests(unittest.TestCase):
         """验证 Schema 的顶层键与模式条件绑定"""
         self.assertIn("config_mode", self.schema)
         self.assertEqual(self.schema["config_mode"]["default"], RESET_MODE_DEFAULTS)
-        self.assertIn(RESET_MODE_DEFAULTS, self.schema["config_mode"]["options"])
+        self.assertEqual(
+            self.schema["config_mode"]["options"],
+            ["简易模式", "进阶模式", "专业模式"],
+        )
+        self.assertNotIn(RESET_MODE_DEFAULTS, self.schema["config_mode"]["options"])
         self.assertIn("simple_settings", self.schema)
         self.assertIn("adv_basic_settings", self.schema)
         self.assertIn("adv_split_settings", self.schema)
