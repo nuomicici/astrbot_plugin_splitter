@@ -342,7 +342,7 @@ class ConfigModesTests(unittest.TestCase):
                 changed = AstrBotConfig(config_path=path, schema=self.schema)
                 self.assertEqual(convert_config_mode(changed)["max_segments"], 4)
 
-    def test_reset_hidden_rules_preserves_selected_and_other_mode_groups_and_clears_carry(self):
+    def test_persistent_hidden_rules_preserves_groups_and_clears_carry(self):
         mode_groups = {
             mode: {group for group, _field in paths.values()}
             for mode, paths in CONFIG_PATHS.items()
@@ -375,7 +375,7 @@ class ConfigModesTests(unittest.TestCase):
                 effective = convert_config_mode(config)
 
                 self.assertEqual(config["config_mode"], mode)
-                self.assertEqual(config["reset_hidden_rules"], False)
+                self.assertTrue(config["reset_hidden_rules"])
                 for group in all_groups:
                     self.assertEqual(config.get(group, {}), before_groups[group], group)
                 self.assertEqual(effective["max_segments"], config[path_group][path_field])
@@ -383,9 +383,9 @@ class ConfigModesTests(unittest.TestCase):
                 self.assertEqual(reset_state["carry"], {})
                 self.assertTrue(reset_state["defaults_isolated"])
 
-                # The one-shot toggle is persisted and does not repeat on reload.
+                # The persistent toggle survives reload while keeping visible edits.
                 reloaded = AstrBotConfig(config_path=path, schema=self.schema)
-                self.assertFalse(reloaded["reset_hidden_rules"])
+                self.assertTrue(reloaded["reset_hidden_rules"])
                 self.assertEqual(convert_config_mode(reloaded), effective)
                 edit_group, edit_key = {
                     "简易模式": ("simple_settings", "max_segments_simple"),
@@ -396,9 +396,14 @@ class ConfigModesTests(unittest.TestCase):
                 reloaded.save_config()
                 after_edit = AstrBotConfig(config_path=path, schema=self.schema)
                 self.assertEqual(convert_config_mode(after_edit)["max_segments"], 6)
+                after_edit["reset_hidden_rules"] = False
+                after_edit.save_config()
+                after_off = AstrBotConfig(config_path=path, schema=self.schema)
+                self.assertFalse(after_off["reset_hidden_rules"])
+                self.assertEqual(convert_config_mode(after_off)["max_segments"], 6)
 
-    def test_reset_hidden_rules_with_sentinel_or_invalid_selection_is_consumed_safely(self):
-        for selection in (RESET_MODE_DEFAULTS, "not-a-mode", None):
+    def test_persistent_hidden_rules_with_invalid_or_missing_selection_keeps_toggle_on(self):
+        for selection in ("not-a-mode", None):
             with self.subTest(selection=selection):
                 config = {
                     "config_mode": "进阶模式",
@@ -418,8 +423,108 @@ class ConfigModesTests(unittest.TestCase):
                 actual = convert_config_mode(config)
                 self.assertEqual(actual, expected)
                 self.assertEqual(config["config_mode"], "进阶模式")
-                self.assertFalse(config["reset_hidden_rules"])
+                self.assertTrue(config["reset_hidden_rules"])
                 self.assertEqual(json.loads(config["mode_conversion_state"])["carry"], {})
+
+    def test_persistent_hidden_rules_mode_switch_does_not_project_or_repeat_carry(self):
+        config = {
+            "config_mode": "简易模式",
+            "simple_settings": {"max_segments_simple": 4},
+            "adv_split_settings": {"max_segments_adv": 2},
+            "reset_hidden_rules": True,
+        }
+        convert_config_mode(config)
+        config["config_mode"] = "进阶模式"
+        result = convert_config_mode(config)
+        self.assertEqual(result["max_segments"], 2)
+        self.assertEqual(config["simple_settings"]["max_segments_simple"], 4)
+        self.assertEqual(config["adv_split_settings"]["max_segments_adv"], 2)
+        self.assertTrue(config["reset_hidden_rules"])
+        self.assertEqual(json.loads(config["mode_conversion_state"])["carry"], {})
+
+        reloaded = json.loads(json.dumps(config))
+        self.assertEqual(convert_config_mode(reloaded), result)
+        self.assertEqual(reloaded["adv_split_settings"]["max_segments_adv"], 2)
+
+    def test_switch_on_with_missing_selection_normalizes_saved_mode(self):
+        config = {
+            "mode_conversion_state": json.dumps({
+                "version": 1, "mode": "简易模式", "carry": {"max_segments": [99, 4]},
+                "defaults_isolated": False,
+            }),
+            "simple_settings": {"max_segments_simple": 4},
+            "reset_hidden_rules": True,
+        }
+        result = convert_config_mode(config)
+        self.assertEqual(config["config_mode"], "简易模式")
+        self.assertEqual(result["max_segments"], 4)
+        self.assertTrue(json.loads(config["mode_conversion_state"])["defaults_isolated"])
+        self.assertEqual(json.loads(config["mode_conversion_state"])["carry"], {})
+
+    def test_switch_on_persists_invalid_mode_normalization_when_state_is_unchanged(self):
+        with TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "splitter_config.json")
+            config = AstrBotConfig(config_path=path, schema=self.schema)
+            config["config_mode"] = "简易模式"
+            config["reset_hidden_rules"] = True
+            convert_config_mode(config)
+            saved_state = config["mode_conversion_state"]
+
+            config["config_mode"] = "invalid-mode"
+            config.save_config()
+            reloaded = AstrBotConfig(config_path=path, schema=self.schema)
+            self.assertEqual(reloaded["mode_conversion_state"], saved_state)
+            convert_config_mode(reloaded)
+            self.assertEqual(reloaded["config_mode"], "简易模式")
+
+            persisted = AstrBotConfig(config_path=path, schema=self.schema)
+            self.assertEqual(persisted["config_mode"], "简易模式")
+            self.assertEqual(persisted["mode_conversion_state"], saved_state)
+
+    def test_switch_on_persists_missing_mode_key_normalization(self):
+        config = {
+            "mode_conversion_state": json.dumps({
+                "version": 1, "mode": "简易模式", "carry": {}, "defaults_isolated": True,
+            }),
+            "reset_hidden_rules": True,
+        }
+        convert_config_mode(config)
+        self.assertEqual(config["config_mode"], "简易模式")
+
+    def test_restore_arrow_remains_full_reset_with_persistent_switch_on_or_off(self):
+        for reset_hidden in (False, True):
+            with self.subTest(reset_hidden=reset_hidden):
+                config = {
+                    "config_mode": "进阶模式",
+                    "mode_conversion_state": json.dumps({
+                        "version": 1, "mode": "进阶模式", "carry": {},
+                        "defaults_isolated": True,
+                    }),
+                    "adv_split_settings": {"max_segments_adv": 3},
+                    "reset_hidden_rules": reset_hidden,
+                }
+                config["config_mode"] = RESET_MODE_DEFAULTS
+                convert_config_mode(config)
+                self.assertEqual(config["adv_split_settings"]["max_segments_adv"],
+                                 _schema_object_defaults(self.schema["adv_split_settings"])["max_segments_adv"])
+                self.assertEqual(config["config_mode"], "进阶模式")
+                self.assertEqual(config["reset_hidden_rules"], reset_hidden)
+                state = json.loads(config["mode_conversion_state"])
+                self.assertEqual(state["carry"], {})
+                self.assertTrue(state["defaults_isolated"])
+
+    def test_reset_arrow_without_saved_mode_preserves_groups_and_isolates_when_switch_on(self):
+        for reset_hidden in (False, True):
+            with self.subTest(reset_hidden=reset_hidden):
+                config = {
+                    "config_mode": RESET_MODE_DEFAULTS,
+                    "simple_settings": {"max_segments_simple": 3},
+                    "reset_hidden_rules": reset_hidden,
+                }
+                convert_config_mode(config)
+                self.assertEqual(config["simple_settings"]["max_segments_simple"], 3)
+                self.assertEqual(config["config_mode"], "简易模式")
+                self.assertEqual(json.loads(config["mode_conversion_state"])["defaults_isolated"], reset_hidden)
 
     def test_schema_default_action_bootstraps_simple_without_clearing_legacy_data(self):
         with TemporaryDirectory() as tmp:

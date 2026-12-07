@@ -265,37 +265,28 @@ def convert_config_mode(config: dict) -> dict:
         state = {}
 
     reset_hidden = config.get(RESET_HIDDEN_RULES) is True
-    force_save = False
-    selected_reset = False
-    if reset_hidden:
-        # This action only clears inherited runtime overrides. The selected mode's
-        # submitted group values are already the editable settings to preserve.
-        config[RESET_HIDDEN_RULES] = False
-        force_save = True
-        if "config_mode" in config and isinstance(selection, str) and selection in CONFIG_PATHS:
-            mode = selection
-            old_mode, isolated, carry = mode, True, {}
-            selected_reset = True
+    if selection == RESET_MODE_DEFAULTS:
+        # The stock reset arrow remains an explicit full reset of the last saved mode.
+        mode = saved_mode or "简易模式"
+        if saved_mode:
+            _reset_mode_settings(config, mode)
+        old_mode, isolated, carry = mode, (saved_mode is not None or reset_hidden), {}
+    elif reset_hidden:
+        # Keep the selected mode's editable values as submitted; discard inherited
+        # carry and read only that mode's native settings while the switch is on.
+        has_valid_selection = (
+            "config_mode" in config and isinstance(selection, str) and selection in CONFIG_PATHS
+        )
+        mode = selection if has_valid_selection else saved_mode or "简易模式"
+        old_mode, isolated, carry = mode, True, {}
+    else:
+        mode = selection if isinstance(selection, str) and selection in CONFIG_PATHS else "简易模式"
+        old_mode = saved_mode or mode
+        isolated = state.get("defaults_isolated") is True
+        carry = state.get("carry", {})
 
-        if not selected_reset:
-            # Sentinel, missing, or invalid selection: consume the toggle without
-            # interpreting a simultaneous stock reset arrow as a reset request.
-            selection = saved_mode or "简易模式"
-            config["config_mode"] = selection
-
-    if not selected_reset:
-        if selection == RESET_MODE_DEFAULTS:
-            mode = saved_mode or "简易模式"
-            if saved_mode:
-                _reset_mode_settings(config, mode)
-            old_mode, isolated, carry = mode, saved_mode is not None, {}
-        else:
-            mode = selection if isinstance(selection, str) and selection in CONFIG_PATHS else "简易模式"
-            old_mode = saved_mode or mode
-            isolated = state.get("defaults_isolated") is True
-            carry = state.get("carry", {})
-
-    if mode != selection:
+    mode_changed = mode != selection or (reset_hidden and "config_mode" not in config)
+    if mode_changed:
         config["config_mode"] = mode
     native = _native_values(config, old_mode, isolated=isolated)
     active = _active_carry(config, old_mode, carry, native) if isinstance(carry, dict) else {}
@@ -316,7 +307,7 @@ def convert_config_mode(config: dict) -> dict:
         },
         ensure_ascii=False, separators=(",", ":"), sort_keys=True,
     )
-    if serialized != raw or mode != selection or force_save:
+    if serialized != raw or mode_changed:
         config[MODE_STATE_KEY] = serialized
         saver = getattr(config, "save_config", None)
         if callable(saver):
