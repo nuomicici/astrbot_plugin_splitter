@@ -342,6 +342,85 @@ class ConfigModesTests(unittest.TestCase):
                 changed = AstrBotConfig(config_path=path, schema=self.schema)
                 self.assertEqual(convert_config_mode(changed)["max_segments"], 4)
 
+    def test_reset_hidden_rules_preserves_selected_and_other_mode_groups_and_clears_carry(self):
+        mode_groups = {
+            mode: {group for group, _field in paths.values()}
+            for mode, paths in CONFIG_PATHS.items()
+        }
+        all_groups = set().union(*mode_groups.values())
+        for mode in CONFIG_PATHS:
+            with self.subTest(mode=mode), TemporaryDirectory() as tmp:
+                path = str(Path(tmp) / "splitter_config.json")
+                config = AstrBotConfig(config_path=path, schema=self.schema)
+                config["config_mode"] = mode
+                convert_config_mode(config)
+
+                path_group, path_field = CONFIG_PATHS[mode]["max_segments"]
+                config[path_group][path_field] = 5
+                for group in all_groups - mode_groups[mode]:
+                    if isinstance(config.get(group), dict):
+                        config[group]["preserve_probe"] = [mode]
+
+                # Create an inherited override without changing any source groups.
+                state = json.loads(config["mode_conversion_state"])
+                config["mode_conversion_state"] = json.dumps({
+                    **state,
+                    "carry": {"max_segments": [99, config[path_group][path_field]]},
+                })
+                before_groups = {
+                    group: json.loads(json.dumps(config.get(group, {})))
+                    for group in all_groups
+                }
+                config["reset_hidden_rules"] = True
+                effective = convert_config_mode(config)
+
+                self.assertEqual(config["config_mode"], mode)
+                self.assertEqual(config["reset_hidden_rules"], False)
+                for group in all_groups:
+                    self.assertEqual(config.get(group, {}), before_groups[group], group)
+                self.assertEqual(effective["max_segments"], config[path_group][path_field])
+                reset_state = json.loads(config["mode_conversion_state"])
+                self.assertEqual(reset_state["carry"], {})
+                self.assertTrue(reset_state["defaults_isolated"])
+
+                # The one-shot toggle is persisted and does not repeat on reload.
+                reloaded = AstrBotConfig(config_path=path, schema=self.schema)
+                self.assertFalse(reloaded["reset_hidden_rules"])
+                self.assertEqual(convert_config_mode(reloaded), effective)
+                edit_group, edit_key = {
+                    "简易模式": ("simple_settings", "max_segments_simple"),
+                    "进阶模式": ("adv_split_settings", "max_segments_adv"),
+                    "专业模式": ("split_settings", "max_segments"),
+                }[mode]
+                reloaded[edit_group][edit_key] = 6
+                reloaded.save_config()
+                after_edit = AstrBotConfig(config_path=path, schema=self.schema)
+                self.assertEqual(convert_config_mode(after_edit)["max_segments"], 6)
+
+    def test_reset_hidden_rules_with_sentinel_or_invalid_selection_is_consumed_safely(self):
+        for selection in (RESET_MODE_DEFAULTS, "not-a-mode", None):
+            with self.subTest(selection=selection):
+                config = {
+                    "config_mode": "进阶模式",
+                    "mode_conversion_state": json.dumps({
+                        "version": 1, "mode": "进阶模式", "carry": {},
+                        "defaults_isolated": False,
+                    }),
+                    "adv_split_settings": {"max_segments_adv": 3},
+                    "reset_hidden_rules": True,
+                }
+                expected = convert_config_mode({**config, "reset_hidden_rules": False,
+                                                "config_mode": "进阶模式"})
+                if selection is None:
+                    config.pop("config_mode")
+                else:
+                    config["config_mode"] = selection
+                actual = convert_config_mode(config)
+                self.assertEqual(actual, expected)
+                self.assertEqual(config["config_mode"], "进阶模式")
+                self.assertFalse(config["reset_hidden_rules"])
+                self.assertEqual(json.loads(config["mode_conversion_state"])["carry"], {})
+
     def test_schema_default_action_bootstraps_simple_without_clearing_legacy_data(self):
         with TemporaryDirectory() as tmp:
             path = str(Path(tmp) / "splitter_config.json")

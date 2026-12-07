@@ -6,6 +6,12 @@
     "options": ["简易模式", "进阶模式", "专业模式"],
     "default": "恢复当前模式默认规则"
   },
+  "reset_hidden_rules": {
+    "description": "重置隐藏规则",
+    "hint": "只恢复所选模式没有对应选项的规则，保留本次保存的可见参数和其他模式设置；重开配置页后自动关闭。",
+    "type": "bool",
+    "default": false
+  },
   "mode_conversion_state": {
     "description": "模式切换状态",
     "type": "string",

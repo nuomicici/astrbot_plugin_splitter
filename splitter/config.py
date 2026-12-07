@@ -12,6 +12,7 @@ from astrbot.api import logger
 MODE_STATE_KEY = "mode_conversion_state"
 MODE_STATE_VERSION = 1
 RESET_MODE_DEFAULTS = "恢复当前模式默认规则"
+RESET_HIDDEN_RULES = "reset_hidden_rules"
 CONFIG_PATHS = {
     "简易模式": {
         "enable_group_split": ("simple_settings", "enable_split"),
@@ -263,16 +264,36 @@ def convert_config_mode(config: dict) -> dict:
     if saved_mode is None:
         state = {}
 
-    if selection == RESET_MODE_DEFAULTS:
-        mode = saved_mode or "简易模式"
-        if saved_mode:
-            _reset_mode_settings(config, mode)
-        old_mode, isolated, carry = mode, saved_mode is not None, {}
-    else:
-        mode = selection if isinstance(selection, str) and selection in CONFIG_PATHS else "简易模式"
-        old_mode = saved_mode or mode
-        isolated = state.get("defaults_isolated") is True
-        carry = state.get("carry", {})
+    reset_hidden = config.get(RESET_HIDDEN_RULES) is True
+    force_save = False
+    selected_reset = False
+    if reset_hidden:
+        # This action only clears inherited runtime overrides. The selected mode's
+        # submitted group values are already the editable settings to preserve.
+        config[RESET_HIDDEN_RULES] = False
+        force_save = True
+        if "config_mode" in config and isinstance(selection, str) and selection in CONFIG_PATHS:
+            mode = selection
+            old_mode, isolated, carry = mode, True, {}
+            selected_reset = True
+
+        if not selected_reset:
+            # Sentinel, missing, or invalid selection: consume the toggle without
+            # interpreting a simultaneous stock reset arrow as a reset request.
+            selection = saved_mode or "简易模式"
+            config["config_mode"] = selection
+
+    if not selected_reset:
+        if selection == RESET_MODE_DEFAULTS:
+            mode = saved_mode or "简易模式"
+            if saved_mode:
+                _reset_mode_settings(config, mode)
+            old_mode, isolated, carry = mode, saved_mode is not None, {}
+        else:
+            mode = selection if isinstance(selection, str) and selection in CONFIG_PATHS else "简易模式"
+            old_mode = saved_mode or mode
+            isolated = state.get("defaults_isolated") is True
+            carry = state.get("carry", {})
 
     if mode != selection:
         config["config_mode"] = mode
@@ -295,7 +316,7 @@ def convert_config_mode(config: dict) -> dict:
         },
         ensure_ascii=False, separators=(",", ":"), sort_keys=True,
     )
-    if serialized != raw or mode != selection:
+    if serialized != raw or mode != selection or force_save:
         config[MODE_STATE_KEY] = serialized
         saver = getattr(config, "save_config", None)
         if callable(saver):
