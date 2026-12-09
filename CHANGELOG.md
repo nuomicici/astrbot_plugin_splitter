@@ -6,6 +6,13 @@ https://github.com/nuomicici/astrbot_plugin_splitter/releases/tag/v1.4.3
 安装
 
 # 更新日志
+## 1.5.1
+> 日期：2026-12-09
+1. 修复智能分段 `_process_text_smart()` 在遇到未闭合的 Markdown 代码块（```` ``` ````）或 `<think>` 块时游标 `i` 未推进导致的死循环（CPU 占满、事件循环阻塞、内存持续增长）问题
+2. 修复自定义分段正则匹配到空字符串（零宽匹配）时可能导致的游标停滞死循环风险
+3. 修复其他插件（陪伴、TTS、反应表情、引用清理等）在发送前重建 `MessageEventResult` 后被误判为非 AI 回复、导致分段静默失效的问题（来自 PR #36）
+4. 修复插件热重载/卸载后主动发送分段仍绑定旧插件实例、无法即时应用新配置的问题（补充 `initialize()` / `terminate()` 生命周期钩子，采纳自 PR #38 安全部分）
+5. 新增单元测试 `tests/test_smart_split.py` 与 `tests/test_pr_fixes.py`，覆盖死循环回归、AI 回复识别兜底及主动发送热重载场景
 ## 1.5.0
 > 日期：2026-11-08
 1. 适配 QQ 官方机器人平台（`qq_official` / `qq_official_webhook`）：修复群聊中只有最后一段能发出、其余分段因「无主动消息权限」失败的问题

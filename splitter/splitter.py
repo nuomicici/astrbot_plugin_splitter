@@ -10,8 +10,17 @@ from astrbot.api.message_components import BaseMessageComponent, Plain
 
 # 成对出现的字符，智能分段时避免在这些符号内部切断
 PAIR_MAP: Dict[str, str] = {
-    '"': '"', "《": "》", "（": "）", "(": ")",
-    "[": "]", "{": "}", "'": "'", "【": "】", "「": "」", "『": "』", "<": ">",
+    '"': '"',
+    "《": "》",
+    "（": "）",
+    "(": ")",
+    "[": "]",
+    "{": "}",
+    "'": "'",
+    "【": "】",
+    "「": "」",
+    "『": "』",
+    "<": ">",
 }
 # 引用/引号字符
 QUOTE_CHARS = {'"', "'", "`"}
@@ -39,11 +48,19 @@ def calculate_delay(cfg_getter, text: str) -> float:
     """根据延迟策略计算分段间隔时间（秒）。"""
     strategy = cfg_getter("delay_strategy", "linear")
     if strategy == "random":
-        return random.uniform(cfg_getter("random_min", 1.0), cfg_getter("random_max", 3.0))
+        return random.uniform(
+            cfg_getter("random_min", 1.0), cfg_getter("random_max", 3.0)
+        )
     if strategy == "log":
-        return min(cfg_getter("log_base", 0.5) + cfg_getter("log_factor", 0.8) * math.log(len(text) + 1), 5.0)
+        return min(
+            cfg_getter("log_base", 0.5)
+            + cfg_getter("log_factor", 0.8) * math.log(len(text) + 1),
+            5.0,
+        )
     if strategy == "linear":
-        return cfg_getter("linear_base", 0.5) + len(text) * cfg_getter("linear_factor", 0.1)
+        return cfg_getter("linear_base", 0.5) + len(text) * cfg_getter(
+            "linear_factor", 0.1
+        )
     return cfg_getter("fixed_delay", 1.5)
 
 
@@ -68,10 +85,21 @@ def split_chain_smart(
             if not comp.text:
                 continue
             if not smart:
-                _process_text_simple(comp.text, pattern, segments, buffer, no_split_around)
+                _process_text_simple(
+                    comp.text, pattern, segments, buffer, no_split_around
+                )
                 weight = 0
             else:
-                weight = _process_text_smart(comp.text, pattern, segments, buffer, cfg_getter, weight, ideal, no_split_around)
+                weight = _process_text_smart(
+                    comp.text,
+                    pattern,
+                    segments,
+                    buffer,
+                    cfg_getter,
+                    weight,
+                    ideal,
+                    no_split_around,
+                )
         else:
             c_type = type(comp).__name__.lower()
             if "reply" in c_type:
@@ -122,7 +150,9 @@ def _process_text_simple(
         if not p:
             continue
         if re.fullmatch(pattern, p):
-            if no_split_around and _is_near_protected_word(tmp, p, parts, parts.index(p), no_split_around):
+            if no_split_around and _is_near_protected_word(
+                tmp, p, parts, parts.index(p), no_split_around
+            ):
                 tmp += p
             else:
                 tmp += p
@@ -187,8 +217,10 @@ def _process_text_smart(
                 weight += idx + 3 - i
                 i = idx + 3
             else:
+                # 未找到闭合标记，将剩余文本整体纳入当前分段并结束循环，避免 i 不前进导致死循环
                 chunk += text[i:]
                 weight += n - i
+                i = n
             continue
 
         # <think> 块保护
@@ -199,8 +231,10 @@ def _process_text_smart(
                 weight += idx + 8 - i
                 i = idx + 8
             else:
+                # 未找到闭合标记，将剩余文本整体纳入当前分段并结束循环，避免 i 不前进导致死循环
                 chunk += text[i:]
                 weight += n - i
+                i = n
             continue
 
         # Markdown 表格保护
@@ -225,17 +259,23 @@ def _process_text_smart(
                 continue
 
         match = compiled.match(text, pos=i)
-        if match:
+        if match and match.group():
             delim = match.group()
             should = False
             if not stack or "\n" in delim:
                 should = True
                 if ideal > 0 and weight < ideal * ratio_min:
                     should = False
-                if should and "\n" not in delim and re.match(r"^[ \t.?!,;:\-']+$", delim):
+                if (
+                    should
+                    and "\n" not in delim
+                    and re.match(r"^[ \t.?!,;:\-']+$", delim)
+                ):
                     p_c = text[i - 1] if i > 0 else ""
                     n_c = text[i + len(delim)] if i + len(delim) < n else ""
-                    if re.match(r"^[a-zA-Z0-9 \t.?!,;:\-']$", p_c) and re.match(r"^[a-zA-Z0-9 \t.?!,;:\-']$", n_c):
+                    if re.match(r"^[a-zA-Z0-9 \t.?!,;:\-']$", p_c) and re.match(
+                        r"^[a-zA-Z0-9 \t.?!,;:\-']$", n_c
+                    ):
                         should = False
                     if should and re.match(r"^[ \t]+$", delim):
                         cjk_re = r"[\u4e00-\u9fff\u3400-\u4dbf\uF900-\uFAFF]"
@@ -256,7 +296,10 @@ def _process_text_smart(
                         if not word:
                             continue
                         wl = len(word)
-                        if scan_pos + wl <= n and text[scan_pos : scan_pos + wl] == word:
+                        if (
+                            scan_pos + wl <= n
+                            and text[scan_pos : scan_pos + wl] == word
+                        ):
                             should = False
                             break
             if should:
