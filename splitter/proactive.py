@@ -14,6 +14,7 @@ def install_send_message_patch(plugin) -> None:
     """劫持 Context.send_message，对主动发送的消息执行分段。
 
     用 _splitter_original_send_message 保存原始实现，避免重复 patch。
+    通过 _splitter_send_owner 指向当前生效的插件实例，支持热重载后切换配置。
     通过 ContextVar 在分段内部回调原始 send_message 时设置 inhibiting 标记，
     防止形成无限递归。
     """
@@ -22,8 +23,8 @@ def install_send_message_patch(plugin) -> None:
         ctx._splitter_send_owner = plugin
         return
     if getattr(ctx, "_splitter_send_patched", False):
-        # An older version's wrapper captures its instance directly. Replace it
-        # only when it is still outermost; leave other plugins' wrappers alone.
+        # 旧版（无 _splitter_send_wrapper）会在闭包中直接捕获旧插件实例；
+        # 仅当其仍位于最外层时替换，避免破坏其他插件之后套上的 wrapper。
         current = ctx.send_message
         if (
             getattr(current, "__module__", None) != __name__
@@ -41,7 +42,7 @@ def install_send_message_patch(plugin) -> None:
     async def patched_send_message(session, message_chain):
         owner = None
         if getattr(ctx, "_splitter_send_wrapper", None) is patched_send_message:
-            owner = ctx._splitter_send_owner
+            owner = getattr(ctx, "_splitter_send_owner", None)
         if owner is None or owner._proactive_inhibit.get():
             return await original(session, message_chain)
         try:
@@ -59,16 +60,17 @@ def install_send_message_patch(plugin) -> None:
 
 
 def uninstall_send_message_patch(plugin) -> None:
-    """重载或禁用时解除旧实例；外层还有其他拦截器时只停用本层。"""
+    """重载或卸载时解除旧实例绑定；若外层还有其他拦截器则仅停用本层。"""
     ctx = plugin.context
     if getattr(ctx, "_splitter_send_owner", None) is not plugin:
         return
     ctx._splitter_send_owner = None
-    if ctx.send_message is ctx._splitter_send_wrapper:
+    wrapper = getattr(ctx, "_splitter_send_wrapper", None)
+    if wrapper is not None and getattr(ctx, "send_message", None) is wrapper:
         ctx.send_message = ctx._splitter_original_send_message
-        del ctx._splitter_send_wrapper
-        del ctx._splitter_send_patched
-        del ctx._splitter_original_send_message
+        for attr in ("_splitter_send_wrapper", "_splitter_send_patched", "_splitter_original_send_message"):
+            if hasattr(ctx, attr):
+                delattr(ctx, attr)
 
 
 async def handle_proactive_send(plugin, session, message_chain) -> bool:
