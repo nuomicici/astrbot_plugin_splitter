@@ -1,8 +1,321 @@
 # splitter/config.py
 # 配置读取、迁移与模式预设逻辑
+import json
+import re
+from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
+
+
+MODE_STATE_KEY = "mode_conversion_state"
+MODE_STATE_VERSION = 1
+RESET_MODE_DEFAULTS = "恢复当前模式默认规则"
+RESET_HIDDEN_RULES = "reset_hidden_rules"
+CONFIG_PATHS = {
+    "简易模式": {
+        "enable_group_split": ("simple_settings", "enable_split"),
+        "enable_proactive_split": ("simple_settings", "enable_proactive_split_simple"),
+        "max_segments": ("simple_settings", "max_segments_simple"),
+        "inject_kaomoji_prompt": ("simple_settings", "protect_emoji"),
+        "clean_before_items": ("simple_settings", "remove_texts_simple"),
+        "enable_reply": ("simple_settings", "enable_reply_simple"),
+        "image_strategy": ("simple_settings", "image_handling"),
+        "delay_strategy": ("simple_settings", "send_speed"),
+    },
+    "进阶模式": {
+        "enable_group_split": ("adv_basic_settings", "enable_group_split_adv"),
+        "enable_proactive_split": ("adv_basic_settings", "enable_proactive_split_adv"),
+        "split_scope": ("adv_basic_settings", "split_scope_adv"),
+        "max_length_no_split": ("adv_basic_settings", "max_length_no_split_adv"),
+        "max_length_to_disable": ("adv_basic_settings", "max_length_to_disable_adv"),
+        "enable_tts_for_segments": ("adv_basic_settings", "enable_tts_for_segments_adv"),
+        "conversation_blacklist": ("adv_basic_settings", "conversation_blacklist_adv"),
+        "conversation_whitelist": ("adv_basic_settings", "conversation_whitelist_adv"),
+        "split_chars": ("adv_split_settings", "split_chars_adv"),
+        "no_split_around": ("adv_split_settings", "no_split_around_adv"),
+        "max_segments": ("adv_split_settings", "max_segments_adv"),
+        "balanced_split_mode": ("adv_split_settings", "balanced_split_adv"),
+        "min_segment_length": ("adv_split_settings", "min_segment_length_adv"),
+        "trim_segment_edge_blank_lines": ("adv_split_settings", "trim_segment_edge_blank_lines_adv"),
+        "clean_before_items": ("adv_clean_settings", "clean_before_items_adv"),
+        "clean_after_items": ("adv_clean_settings", "clean_after_items_adv"),
+        "inject_kaomoji_prompt": ("adv_clean_settings", "inject_kaomoji_prompt_adv"),
+        "replace_rules": ("adv_clean_settings", "replace_rules_adv"),
+        "reverse_replace": ("adv_clean_settings", "reverse_replace_adv"),
+        "image_strategy": ("adv_reply_media_settings", "image_strategy_adv"),
+        "at_strategy": ("adv_reply_media_settings", "at_strategy_adv"),
+        "face_strategy": ("adv_reply_media_settings", "face_strategy_adv"),
+        "other_media_strategy": ("adv_reply_media_settings", "other_media_strategy_adv"),
+        "enable_reply": ("adv_reply_media_settings", "enable_reply_adv"),
+        "enable_smart_reply": ("adv_reply_media_settings", "enable_smart_reply_adv"),
+        "delay_strategy": ("adv_delay_settings", "send_speed_adv"),
+    },
+    "专业模式": {
+        **{key: (group, key) for group, keys in {
+            "basic_settings": ("enable_group_split", "enable_proactive_split", "split_scope", "max_length_no_split", "max_length_to_disable", "enable_tts_for_segments", "conversation_blacklist", "conversation_whitelist"),
+            "split_settings": ("split_regex", "no_split_around", "enable_smart_split", "balanced_split_mode", "max_segments", "min_segment_length", "balanced_split_ratio_min", "balanced_split_ratio_max", "trim_segment_edge_blank_lines"),
+            "clean_settings": ("clean_before_regex", "clean_after_regex", "inject_kaomoji_prompt", "replace_rules", "reverse_replace"),
+            "reply_media_settings": ("enable_smart_reply", "enable_reply", "image_strategy", "at_strategy", "face_strategy", "other_media_strategy"),
+            "delay_settings": ("delay_strategy", "linear_base", "linear_factor", "log_base", "log_factor", "random_min", "random_max", "fixed_delay"),
+        }.items() for key in keys},
+    },
+}
+SIMPLE_CHARS = ["。", "？", "！", "?", "!", "；", ";", "\n"]
+DEFAULTS = {
+    "enable_group_split": True, "enable_proactive_split": True, "split_scope": "llm_only",
+    "max_length_no_split": 0, "max_length_to_disable": 0, "enable_tts_for_segments": True,
+    "conversation_blacklist": [], "conversation_whitelist": [], "no_split_around": [],
+    "split_regex": r"[。？！?!\\\n…]+",
+    "enable_smart_split": True, "balanced_split_mode": False, "max_segments": 7,
+    "min_segment_length": 10, "balanced_split_ratio_min": 0.4, "balanced_split_ratio_max": 0.9,
+    "trim_segment_edge_blank_lines": True, "clean_before_items": [], "clean_after_items": [],
+    "clean_before_regex": "", "clean_after_regex": "", "inject_kaomoji_prompt": False,
+    "replace_rules": [], "reverse_replace": False, "image_strategy": "单独", "at_strategy": "跟随下段",
+    "face_strategy": "嵌入", "other_media_strategy": "跟随下段", "enable_reply": True,
+    "enable_smart_reply": False, "delay_strategy": "linear", "linear_base": 0.5,
+    "linear_factor": 0.1, "log_base": 0.5, "log_factor": 0.8, "random_min": 1.0,
+    "random_max": 3.0, "fixed_delay": 1.5,
+}
+DELAY_PARAMS = {"linear_base", "linear_factor", "log_base", "log_factor",
+                "random_min", "random_max", "fixed_delay"}
+PHASES = ("clean_before", "clean_after")
+
+
+def build_simple_split_pattern(chars: list) -> str:
+    """沿用列表模式的转义及长分隔符优先逻辑。"""
+    escaped = [re.escape(str(c).replace("\\n", "\n").replace("\\t", "\t")) for c in chars if c]
+    escaped.sort(key=len, reverse=True)
+    return _printable_regex("(?:{})+".format("|".join(escaped))) if escaped else r"[\n]+"
+
+
+def _printable_regex(pattern: str) -> str:
+    return pattern.replace("\\\n", r"\n").replace("\\\t", r"\t")
+
+
+def _mode_scoped_config(config: dict, mode: str) -> dict:
+    """隔离恢复默认后的当前模式，防止其他模式遗留配置覆盖其预设。"""
+    scoped = {}
+    for group, field in CONFIG_PATHS[mode].values():
+        values = config.get(group)
+        if isinstance(values, dict) and field in values:
+            scoped.setdefault(group, {})[field] = values[field]
+    return scoped
+
+
+def _schema_group_defaults(group_schema: dict) -> dict:
+    """展开 AstrBot object 分组的 schema 默认值，避免硬编码第二份配置。"""
+    def value_for(item: dict) -> Any:
+        if "default" in item:
+            return deepcopy(item["default"])
+        if item.get("type") == "object":
+            return {key: value_for(value) for key, value in item.get("items", {}).items()}
+        if item.get("type") == "template_list":
+            return []
+        return None
+
+    return {
+        key: value_for(item)
+        for key, item in group_schema.get("items", {}).items()
+    }
+
+
+def _reset_mode_settings(config: dict, mode: str) -> None:
+    schema = getattr(config, "schema", None)
+    if not isinstance(schema, dict):
+        schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+        with schema_path.open(encoding="utf-8") as file:
+            schema = json.load(file)
+
+    expected_condition = {"config_mode": mode}
+    for key, group_schema in schema.items():
+        if group_schema.get("condition") != expected_condition:
+            continue
+        defaults = _schema_group_defaults(group_schema)
+        current = config.get(key)
+        if isinstance(current, dict):
+            current.update(defaults)
+        else:
+            config[key] = defaults
+
+
+def _native_values(config: dict, mode: str, isolated: bool = False) -> dict:
+    if isolated:
+        config = _mode_scoped_config(config, mode)
+    is_pro = mode == "专业模式"
+    presets = {}
+    if mode == "简易模式":
+        presets = apply_simple_mode_defaults(config)
+    elif mode == "进阶模式":
+        presets = apply_advanced_mode_defaults(config)
+    values = {key: get_cfg(config, is_pro, presets, key, default) for key, default in DEFAULTS.items()}
+    values["enable_passive_split"] = is_pro or bool(values["enable_group_split"])
+    if not is_pro:
+        values["split_regex"] = build_simple_split_pattern(presets["split_chars"])
+    for phase in PHASES:
+        values[f"{phase}_mode"] = "regex" if is_pro else "items"
+        inactive = f"{phase}_items" if is_pro else f"{phase}_regex"
+        values[inactive] = [] if is_pro else ""
+    return values
+
+
+def _path_for(mode: str, key: str) -> tuple[str, str] | None:
+    """将隐藏的行为参数关联到能替换该行为的可见选项。"""
+    paths = CONFIG_PATHS[mode]
+    if key == "enable_passive_split":
+        key = "enable_group_split"
+    elif key in DELAY_PARAMS and mode != "专业模式":
+        key = "delay_strategy"
+    elif key == "split_regex" and mode != "专业模式":
+        key = "split_chars"
+    else:
+        for phase in PHASES:
+            if key.startswith(phase + "_"):
+                key = f"{phase}_{'regex' if mode == '专业模式' else 'items'}"
+                break
+    return paths.get(key)
+
+
+def _read_path(config: dict, path: tuple[str, str]) -> Any:
+    group = config.get(path[0], {})
+    return group.get(path[1]) if isinstance(group, dict) else None
+
+
+def _literal_regex(pattern: str) -> str | None:
+    """只反解确切可识别的转义字面量。"""
+    def unescape(match: re.Match) -> str:
+        char = match[1]
+        return {"n": "\n", "t": "\t"}.get(char, char)
+
+    value = re.sub(r"\\(.)", unescape, pattern, flags=re.DOTALL)
+    return value if _printable_regex(re.escape(value)) == pattern else None
+
+
+def _literal_split_chars(pattern: str) -> list[str]:
+    if pattern == r"[\n]+":
+        return ["\n"]
+    if isinstance(pattern, str) and pattern.startswith("(?:") and pattern.endswith(")+"):
+        parts = re.findall(r"(?:\\.|[^\\|])+", pattern[3:-2], flags=re.DOTALL)
+        chars = [_literal_regex(part) for part in parts]
+        if chars and all(chars) and build_simple_split_pattern(chars) == pattern:
+            return chars
+    # 常见、无转义或范围的单字符集合。其余正则由运行时原样保留。
+    if isinstance(pattern, str) and pattern.startswith("[") and pattern.endswith("]+"):
+        chars = list(pattern[1:-2])
+        if chars and not any(c in r"\\[]^-" for c in chars):
+            return chars
+    return []
+
+
+def _project_settings(config: dict, mode: str, effective: dict) -> None:
+    projected = dict(effective)
+    if mode != "专业模式":
+        projected["split_chars"] = _literal_split_chars(effective["split_regex"])
+        strategy = effective["delay_strategy"]
+        fixed = effective["fixed_delay"]
+        projected["delay_strategy"] = (
+            ("快速" if isinstance(fixed, (int, float)) and fixed < 1.4 else "慢速")
+            if strategy == "fixed" else "自然"
+        )
+        if mode == "简易模式":
+            projected["image_strategy"] = "单独发" if effective["image_strategy"] == "单独" else "跟文字一起"
+        else:
+            projected["split_scope"] = "仅AI回复" if effective["split_scope"] == "llm_only" else "全部输出"
+            if effective["image_strategy"] == "嵌入":
+                projected["image_strategy"] = "跟随下段"
+    for phase in PHASES:
+        if mode == "专业模式" and effective[f"{phase}_mode"] == "items":
+            # 展示普通文本对应的正则；多次顺序删除仍在运行时按原顺序执行。
+            regex = "|".join(re.escape(item) for item in effective[f"{phase}_items"] if item)
+            projected[f"{phase}_regex"] = _printable_regex(regex)
+        elif mode != "专业模式" and effective[f"{phase}_mode"] == "regex":
+            literal = _literal_regex(effective[f"{phase}_regex"]) if effective[f"{phase}_regex"] else None
+            projected[f"{phase}_items"] = [literal] if literal else []
+    for key, (group, field) in CONFIG_PATHS[mode].items():
+        if not isinstance(config.get(group), dict):
+            config[group] = {}
+        config[group][field] = deepcopy(projected[key])
+
+
+def _active_carry(config: dict, mode: str, carry: dict, native: dict) -> dict:
+    active = {}
+    for key, entry in carry.items():
+        if key not in native or not isinstance(entry, list) or len(entry) != 2:
+            continue
+        path = _path_for(mode, key)
+        value, anchor = entry
+        if path is None or _read_path(config, path) == anchor:
+            active[key] = [value, anchor]
+    return active
+
+
+def convert_config_mode(config: dict) -> dict:
+    """返回当前生效参数，按需转换模式或恢复当前模式的默认规则。"""
+    selection = config.get("config_mode", "简易模式")
+    raw = config.get(MODE_STATE_KEY, "")
+    try:
+        state = json.loads(raw) if isinstance(raw, str) else {}
+    except ValueError:
+        state = {}
+    valid_state = isinstance(state, dict) and state.get("version") == MODE_STATE_VERSION
+    saved_mode = state.get("mode") if valid_state else None
+    saved_mode = saved_mode if isinstance(saved_mode, str) and saved_mode in CONFIG_PATHS else None
+    if saved_mode is None:
+        state = {}
+
+    reset_hidden = config.get(RESET_HIDDEN_RULES) is True
+    if selection == RESET_MODE_DEFAULTS:
+        # The stock reset arrow remains an explicit full reset of the last saved mode.
+        mode = saved_mode or "简易模式"
+        if saved_mode:
+            _reset_mode_settings(config, mode)
+        old_mode, isolated, carry = mode, (saved_mode is not None or reset_hidden), {}
+    elif reset_hidden:
+        # Keep the selected mode's editable values as submitted; discard inherited
+        # carry and read only that mode's native settings while the switch is on.
+        has_valid_selection = (
+            "config_mode" in config and isinstance(selection, str) and selection in CONFIG_PATHS
+        )
+        mode = selection if has_valid_selection else saved_mode or "简易模式"
+        old_mode, isolated, carry = mode, True, {}
+    else:
+        mode = selection if isinstance(selection, str) and selection in CONFIG_PATHS else "简易模式"
+        old_mode = saved_mode or mode
+        isolated = state.get("defaults_isolated") is True
+        carry = state.get("carry", {})
+
+    mode_changed = mode != selection or (reset_hidden and "config_mode" not in config)
+    if mode_changed:
+        config["config_mode"] = mode
+    native = _native_values(config, old_mode, isolated=isolated)
+    active = _active_carry(config, old_mode, carry, native) if isinstance(carry, dict) else {}
+    effective = {**native, **{key: entry[0] for key, entry in active.items()}}
+    if mode != old_mode:
+        _project_settings(config, mode, effective)
+        native = _native_values(config, mode)
+        active = {
+            key: [value, _read_path(config, path) if (path := _path_for(mode, key)) else None]
+            for key, value in effective.items() if value != native[key]
+        }
+    serialized = json.dumps(
+        {
+            "version": MODE_STATE_VERSION,
+            "mode": mode,
+            "carry": active,
+            "defaults_isolated": isolated and mode == old_mode,
+        },
+        ensure_ascii=False, separators=(",", ":"), sort_keys=True,
+    )
+    if serialized != raw or mode_changed:
+        config[MODE_STATE_KEY] = serialized
+        saver = getattr(config, "save_config", None)
+        if callable(saver):
+            try:
+                saver()
+            except OSError:
+                logger.warning("[Splitter] 配置模式转换状态保存失败", exc_info=True)
+    return deepcopy({**native, **{key: entry[0] for key, entry in active.items()}})
 
 
 def get_cfg(config: dict, is_pro_mode: bool, simple_overrides: dict, key: str, default: Any = None) -> Any:
