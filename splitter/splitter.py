@@ -3,6 +3,7 @@
 import math
 import random
 import re
+from itertools import accumulate
 from typing import Dict, List, Optional
 
 from astrbot.api.message_components import BaseMessageComponent, Plain
@@ -11,6 +12,9 @@ from astrbot.api.message_components import BaseMessageComponent, Plain
 # 成对出现的字符，智能分段时避免在这些符号内部切断
 PAIR_MAP: Dict[str, str] = {
     '"': '"',
+    "“": "”",
+    "‘": "’",
+    "`": "`",
     "《": "》",
     "（": "）",
     "(": ")",
@@ -22,8 +26,8 @@ PAIR_MAP: Dict[str, str] = {
     "『": "』",
     "<": ">",
 }
-# 引用/引号字符
-QUOTE_CHARS = {'"', "'", "`"}
+CLOSERS = set(PAIR_MAP.values()) - PAIR_MAP.keys()
+APOSTROPHE = re.compile(r"(?<=[a-zA-Z0-9])['’](?=[a-zA-Z0-9])")
 SECONDARY_PATTERN = re.compile(r"[，,、；;]+")
 
 
@@ -188,57 +192,27 @@ def _is_near_protected_word(
     return False
 
 
-def _process_text_smart(
-    text: str,
-    pattern: str,
-    segments: list,
-    buffer: list,
-    cfg_getter,
-    start_w: int = 0,
-    ideal: int = 0,
-    no_split_around: Optional[list] = None,
-) -> int:
-    """智能分段：处理成对符号、代码块、表格保护，返回累计权重。"""
-    stack: list = []
-    compiled = re.compile(pattern)
-    i = 0
+def _scan_protection(text: str) -> tuple[dict[int, tuple[int, int]], list[int]]:
+    """Index opaque blocks and the matched pair depth at each text boundary."""
+    blocks = {}
+    stack = []
     n = len(text)
-    chunk = ""
-    weight = start_w
-    ratio_min = cfg_getter("balanced_split_ratio_min", 0.4)
-    ratio_max = cfg_getter("balanced_split_ratio_max", 0.9)
-
+    changes = [0] * (n + 1)
+    i = 0
     while i < n:
-        # 代码块保护
-        if text.startswith("```", i) and (i == 0 or text[i - 1] == "\n"):
-            idx = text.find("```", i + 3)
-            if idx != -1:
-                chunk += text[i : idx + 3]
-                weight += idx + 3 - i
-                i = idx + 3
-            else:
-                # 未找到闭合标记，将剩余文本整体纳入当前分段并结束循环，避免 i 不前进导致死循环
-                chunk += text[i:]
-                weight += n - i
-                i = n
-            continue
-
-        # <think> 块保护
-        if text.startswith("<think>", i) and (i == 0 or text[i - 1] == "\n"):
-            idx = text.find("</think>", i + 7)
-            if idx != -1:
-                chunk += text[i : idx + 8]
-                weight += idx + 8 - i
-                i = idx + 8
-            else:
-                # 未找到闭合标记，将剩余文本整体纳入当前分段并结束循环，避免 i 不前进导致死循环
-                chunk += text[i:]
-                weight += n - i
-                i = n
+        line_start = i == 0 or text[i - 1] == "\n"
+        if line_start and text.startswith(("```", "<think>"), i):
+            opening, closing = (
+                ("```", "```") if text[i] == "`" else ("<think>", "</think>")
+            )
+            idx = text.find(closing, i + len(opening))
+            end = n if idx == -1 else idx + len(closing)
+            blocks[i] = (end, end - i)
+            i = end
             continue
 
         # Markdown 表格保护
-        if (i == 0 or text[i - 1] == "\n") and i < n and text[i] == "|":
+        if line_start and text[i] == "|":
             table_end = i
             pos = i
             while pos < n:
@@ -253,16 +227,71 @@ def _process_text_smart(
                     break
             if table_end > i + 1:
                 table_text = text[i:table_end]
-                chunk += table_text
-                weight += sum(1 for c in table_text if not c.isspace())
+                blocks[i] = (table_end, sum(not c.isspace() for c in table_text))
                 i = table_end
                 continue
 
+        char = text[i]
+        if not APOSTROPHE.match(text, i):
+            if stack and char == stack[-1][0]:
+                _, start = stack.pop()
+                changes[start + 1] += 1
+                changes[i + 1] -= 1
+            elif char in PAIR_MAP:
+                stack.append((PAIR_MAP[char], i))
+        i += 1
+
+    return blocks, list(accumulate(changes))
+
+
+def _process_text_smart(
+    text: str,
+    pattern: str,
+    segments: list,
+    buffer: list,
+    cfg_getter,
+    start_w: int = 0,
+    ideal: int = 0,
+    no_split_around: Optional[list] = None,
+) -> int:
+    """智能分段：处理成对符号、代码块、表格保护，返回累计权重。"""
+    blocks, depth = _scan_protection(text)
+    compiled = re.compile(pattern)
+    i = 0
+    n = len(text)
+    chunk = ""
+    weight = start_w
+    ratio_min = cfg_getter("balanced_split_ratio_min", 0.4)
+    ratio_max = cfg_getter("balanced_split_ratio_max", 0.9)
+
+    while i < n:
+        if i in blocks:
+            end, block_weight = blocks[i]
+            chunk += text[i:end]
+            weight += block_weight
+            i = end
+            continue
+
         match = compiled.match(text, pos=i)
         if match and match.group():
-            delim = match.group()
+            end = match.end()
+            # Keep consecutive closers and punctuation with the preceding sentence.
+            # Symmetric quotes can also open the next sentence, so check their depth.
+            closed = False
+            while end < n:
+                if depth[end] > depth[end + 1] or text[end] in CLOSERS:
+                    closed = True
+                elif not (closed or depth[end]) or text[end] not in "。！？!?…":
+                    break
+                end += 1
+            if closed:
+                tail = compiled.match(text, end)
+                if tail:
+                    end = tail.end()
+            delim = text[i:end]
+            continues = closed and end < n and text[end] in "，,、"
             should = False
-            if not stack or "\n" in delim:
+            if not continues and (not depth[end] or "\n" in delim):
                 should = True
                 if ideal > 0 and weight < ideal * ratio_min:
                     should = False
@@ -272,7 +301,7 @@ def _process_text_smart(
                     and re.match(r"^[ \t.?!,;:\-']+$", delim)
                 ):
                     p_c = text[i - 1] if i > 0 else ""
-                    n_c = text[i + len(delim)] if i + len(delim) < n else ""
+                    n_c = text[end] if end < n else ""
                     if re.match(r"^[a-zA-Z0-9 \t.?!,;:\-']$", p_c) and re.match(
                         r"^[a-zA-Z0-9 \t.?!,;:\-']$", n_c
                     ):
@@ -288,8 +317,7 @@ def _process_text_smart(
                             if (p_is_cjk and n_is_lat) or (p_is_lat and n_is_cjk):
                                 should = False
                 if should and no_split_around:
-                    after_pos = i + len(delim)
-                    scan_pos = after_pos
+                    scan_pos = end
                     while scan_pos < n and text[scan_pos] in " \t":
                         scan_pos += 1
                     for word in no_split_around:
@@ -302,21 +330,19 @@ def _process_text_smart(
                         ):
                             should = False
                             break
+            chunk += delim
             if should:
-                chunk += delim
                 buffer.append(Plain(chunk))
                 segments.append(buffer[:])
                 buffer.clear()
                 chunk = ""
                 weight = 0
-                i += len(delim)
             else:
-                chunk += delim
                 weight += len(delim)
-                i += len(delim)
+            i = end
             continue
 
-        if ideal > 0 and weight >= ideal * ratio_max and not stack:
+        if ideal > 0 and weight >= ideal * ratio_max and not depth[i]:
             sec = SECONDARY_PATTERN.match(text, pos=i)
             if sec:
                 delim = sec.group()
@@ -330,16 +356,6 @@ def _process_text_smart(
                 continue
 
         char = text[i]
-        if char in QUOTE_CHARS:
-            if stack and stack[-1] == char:
-                stack.pop()
-            elif not stack:
-                stack.append(char)
-        elif not stack and char in PAIR_MAP:
-            stack.append(char)
-        elif stack and char == PAIR_MAP.get(stack[-1]):
-            stack.pop()
-
         chunk += char
         i += 1
         weight += 1 if not char.isspace() else 0
