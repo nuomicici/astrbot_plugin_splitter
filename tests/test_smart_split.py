@@ -10,6 +10,65 @@ def _default_cfg_getter(key, default=None):
 
 
 class SmartSplitProtectionTests(unittest.TestCase):
+    def test_quote_boundaries(self):
+        cases = [
+            ["他说：“快走。别回头！”", "门关了。"],
+            ["“真的？！”", "「当然！」"],
+            ["（她说：“‘走！’现在！”）……", "随后。"],
+            ["“快走！”。", "门关了。"],
+            ["“快走！”，她喊道。"],
+            ["“忘了闭合！", "仍能分段。"],
+            ["I'm ready！", "Let's go！"],
+            ["‘I’m ready！继续。’", "结束。"],
+            ["“快走！”"],
+            ["快走！”", "门关了。"],
+            ["“走！……”", "随后。"],
+            ['"走！"', '"好！"'],
+        ]
+        for expected in cases:
+            with self.subTest(expected=expected):
+                segments = split_chain_smart(
+                    [Plain("".join(expected))],
+                    r"[。？！?!]+",
+                    True,
+                    {},
+                    False,
+                    False,
+                    _default_cfg_getter,
+                )
+                self.assertEqual(
+                    ["".join(c.text for c in seg) for seg in segments], expected
+                )
+
+    def test_quote_in_code_does_not_pair_with_prose(self):
+        text = "“未闭合。\n```\n”代码。\n```"
+        segments = split_chain_smart(
+            [Plain(text)],
+            r"。",
+            True,
+            {},
+            False,
+            False,
+            _default_cfg_getter,
+        )
+        self.assertEqual(
+            [seg[0].text for seg in segments], ["“未闭合。", "\n```\n”代码。\n```"]
+        )
+
+    def test_protected_word_after_closing_quote(self):
+        text = "“快走！”  她说。"
+        segments = split_chain_smart(
+            [Plain(text)],
+            r"[。！]",
+            True,
+            {},
+            False,
+            False,
+            _default_cfg_getter,
+            no_split_around=["她说"],
+        )
+        self.assertEqual([seg[0].text for seg in segments], [text])
+
     def test_unclosed_code_block_at_start_does_not_hang(self):
         """未闭合的代码块在文本开头时应正常返回，不触发死循环。"""
         text = "```python\nprint('hello')\n# missing closing fence"
