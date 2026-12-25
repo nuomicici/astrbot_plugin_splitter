@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -30,7 +31,7 @@ class ProactiveSendTests(unittest.IsolatedAsyncioTestCase):
         plugin._get_cfg = fake_get_cfg
         plugin._is_model_generated_reply = lambda event, result: True
         plugin._get_processing_lock = lambda key: asyncio.Lock()
-        plugin._proactive_inhibit = asyncio.ContextVar(
+        plugin._proactive_inhibit = contextvars.ContextVar(
             "__splitter_proactive_inhibit", default=False
         )
         # 记录原始 send_message 调用
@@ -42,7 +43,7 @@ class ProactiveSendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_send_message_patched_on_loaded_when_enabled(self):
         plugin, original_send, _ = self._make_plugin(enable_proactive=True)
-        plugin._on_loaded()
+        await plugin._on_loaded()
         # 劫持后 context.send_message 已被替换，且原始实现已保存
         self.assertTrue(getattr(plugin.context, "_splitter_send_patched", False))
         self.assertTrue(
@@ -51,7 +52,7 @@ class ProactiveSendTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_send_message_not_patched_when_disabled(self):
         plugin, original_send, _ = self._make_plugin(enable_proactive=False)
-        plugin._on_loaded()
+        await plugin._on_loaded()
         self.assertFalse(getattr(plugin.context, "_splitter_send_patched", False))
         # send_message 仍为原始引用
         self.assertIs(plugin.context.send_message, original_send)
@@ -87,6 +88,8 @@ class ProactiveSendTests(unittest.IsolatedAsyncioTestCase):
                 "enable_smart_split": True,
                 "balanced_split_mode": False,
                 "max_segments": 7,
+                "delay_strategy": "fixed",
+                "fixed_delay": 0,
                 "min_segment_length": 0,
                 "enable_reply": True,
                 "enable_smart_reply": False,
@@ -119,7 +122,7 @@ class ProactiveSendTests(unittest.IsolatedAsyncioTestCase):
     async def test_patched_send_message_reentry_guard(self):
         """分段内部回调原始 send_message 时不应再次进入拦截逻辑。"""
         plugin, original_send, _ = self._make_plugin(enable_proactive=True)
-        plugin._on_loaded()
+        await plugin._on_loaded()
         patched = plugin.context.send_message
 
         # 模拟分段内部发送：设置 inhibiting 标记后调用 patched

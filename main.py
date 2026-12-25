@@ -8,11 +8,12 @@ from typing import Any, Dict, List
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import BaseMessageComponent, Plain, Reply, Record
+from astrbot.api.message_components import BaseMessageComponent, Plain, Reply, Record, At
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star
 
 try:
+    from .splitter.cleaning import has_payload, prepare_output, transform_plain
     from .splitter.config import (
         apply_advanced_mode_defaults,
         apply_simple_mode_defaults,
@@ -54,6 +55,7 @@ try:
         will_use_framework_tts,
     )
 except ImportError:
+    from splitter.cleaning import has_payload, prepare_output, transform_plain
     from splitter.config import (
         apply_advanced_mode_defaults,
         apply_simple_mode_defaults,
@@ -94,6 +96,32 @@ except ImportError:
         process_tts_for_segment,
         will_use_framework_tts,
     )
+
+
+_TOOL_RECEIPTS = "_send_message_to_user_current_session_plain_texts"
+
+
+class _CurrentResultReceipts(list):
+    """Keep SDK receipts intact; suppress only a transformed-result collision.
+
+    The SDK tool appends original text to this event-local list. RespondStage
+    performs membership on the transformed result's text. Its membership must
+    not mistake our changed/split text for the original response.
+    """
+    def __init__(self, receipts, event, result, collision):
+        super().__init__(receipts)
+        self._event = event
+        self._result = result
+        self._collision = collision
+
+    def __contains__(self, value):
+        if self._event is not None:
+            if self._event.get_result() is not self._result:
+                # A later result resumes the native membership semantics.
+                self._event = self._result = self._collision = None
+            elif value == self._collision:
+                return False
+        return super().__contains__(value)
 
 
 class MessageSplitterPlugin(Star):
@@ -252,19 +280,57 @@ class MessageSplitterPlugin(Star):
         if split_scope == "llm_only" and not is_llm_reply:
             return
 
-        # --- 2. 长度校验 ---
-        total_text_len = sum(len(c.text) for c in result.chain if isinstance(c, Plain))
-        max_len_no_split = self._get_cfg("max_length_no_split", 0)
-        if max_len_no_split > 0 and total_text_len < max_len_no_split:
-            return
-        max_len_disable = self._get_cfg("max_length_to_disable", 0)
-        if max_len_disable > 0 and total_text_len > max_len_disable:
-            return
+        try:
+            conv_key = self._get_conversation_key(event)
+            lock = self._get_processing_lock(conv_key)
+            async with lock:
+                # Another callback may have processed this same result while we waited.
+                if getattr(result, "__splitter_processed", False):
+                    return
+                # AstrBot records original tool text, not the cleaned copy.
+                # Check its exact same-event dedup contract before dispatch.
+                original_text = self._tool_text(result)
+                sent = self._tool_receipts(event)
+                if original_text and list.__contains__(sent, original_text):
+                    setattr(result, "__splitter_processed", True)
+                    result.chain.clear()
+                    return
+                await self._do_split_and_send(event, result, is_proactive=False)
+                self._preserve_original_tool_dedup(event, result, original_text)
+        except BaseException:
+            # The framework catches hook exceptions, even cancellation.
+            # Never expose an unprocessed original response on those paths.
+            result.chain.clear()
+            raise
 
-        conv_key = self._get_conversation_key(event)
-        lock = self._get_processing_lock(conv_key)
-        async with lock:
-            await self._do_split_and_send(event, result, is_proactive=False)
+    @staticmethod
+    def _tool_receipts(event):
+        get_extra = getattr(event, "get_extra", None)
+        sent = get_extra(_TOOL_RECEIPTS, []) if callable(get_extra) else []
+        return sent if isinstance(sent, list) else []
+
+    @staticmethod
+    def _tool_text(result):
+        get_text = getattr(result, "get_plain_text", None)
+        if not callable(get_text) or not all(isinstance(c, (Plain, Reply, At)) for c in result.chain):
+            return None
+        return get_text().strip() or None
+
+    def _preserve_original_tool_dedup(self, event, result, original_text):
+        # Keep this adapter narrowly scoped to the SDK's known collision key,
+        # this result object, and actual transformed text. No global SDK patch.
+        if event.get_result() is not result:
+            return
+        final_text = self._tool_text(result)
+        if not final_text or final_text == original_text:
+            return
+        sent = self._tool_receipts(event)
+        set_extra = getattr(event, "set_extra", None)
+        if callable(set_extra) and list.__contains__(sent, final_text):
+            set_extra(_TOOL_RECEIPTS, _CurrentResultReceipts(sent, event, result, final_text))
+
+    def _prepare_output(self, chain):
+        return prepare_output(chain, self._get_cfg, self._is_pro_mode, logger.warning)
 
     # ------------------------------------------------------------------
     # 主动发送拦截（委托给 splitter.proactive）
@@ -272,7 +338,7 @@ class MessageSplitterPlugin(Star):
     def _install_send_message_patch(self) -> None:
         install_send_message_patch(self)
 
-    async def _handle_proactive_send(self, session, message_chain) -> bool:
+    async def _handle_proactive_send(self, session, message_chain):
         return await handle_proactive_send(self, session, message_chain)
 
     def _build_synthetic_event(self, session) -> "AstrMessageEvent | None":
@@ -326,10 +392,7 @@ class MessageSplitterPlugin(Star):
 
         设置 ContextVar inhibiting 标记，避免被 patch 后的 send_message 再次拦截。
         """
-        if not seg_chain:
-            return
-        text_content = "".join([c.text for c in seg_chain if isinstance(c, Plain)])
-        if not text_content.strip(" \t\r\n\u200b") and not any(not isinstance(c, Plain) for c in seg_chain):
+        if not has_payload(seg_chain):
             return
         mc = MessageChain()
         mc.chain = seg_chain
@@ -345,9 +408,14 @@ class MessageSplitterPlugin(Star):
         try:
             original = getattr(self.context, "_splitter_original_send_message", None)
             if original is not None:
-                await original(event.unified_msg_origin, mc)
+                sent = await original(event.unified_msg_origin, mc)
             else:
-                await self.context.send_message(event.unified_msg_origin, mc)
+                sent = await self.context.send_message(event.unified_msg_origin, mc)
+            # Native Context.send_message returns False if no matching platform.
+            # None (event.send style) and other non-bool adapter receipts are
+            # not reinterpreted here. Never report False as a successful split.
+            if sent is False:
+                raise RuntimeError("[Splitter] 未找到可发送该消息的平台")
         finally:
             self._proactive_inhibit.reset(token)
 
@@ -355,47 +423,47 @@ class MessageSplitterPlugin(Star):
     # 核心分段与发送逻辑
     # ------------------------------------------------------------------
     async def _do_split_and_send(
-        self, event: AstrMessageEvent, result: Any, is_proactive: bool = False
+        self, event: AstrMessageEvent, result: Any, is_proactive: bool = False, *, prepared=None
     ) -> None:
         setattr(result, "__splitter_processed", True)
-        split_mode = self._get_cfg("split_mode", "regex")
-        if self._is_pro_mode:
-            split_mode = "regex"
+        delivery_attempted = False
 
-        # --- 2.5. 文本替换 ---
-        replace_rules = self._get_cfg("replace_rules", [])
-        if replace_rules:
-            parsed_rules = []
-            for rule in replace_rules:
-                if not isinstance(rule, dict):
-                    continue
-                find = rule.get("find", "")
-                if not find:
-                    continue
-                parsed_rules.append((unescape_replace_str(find), unescape_replace_str(rule.get("replace", ""))))
-            if parsed_rules:
-                for comp in result.chain:
-                    if isinstance(comp, Plain) and comp.text:
-                        comp.text = apply_replace_rules(comp.text, parsed_rules)
+        async def deliver(seg_chain, index, total):
+            nonlocal delivery_attempted
+            # Transfer ownership of this response BEFORE crossing the transport
+            # boundary. An adapter can fail after accepting only part of a chain;
+            # AstrBot catches hook exceptions and otherwise sends result.chain.
+            if not has_payload(seg_chain):
+                return
+            delivery_attempted = True
+            result.chain.clear()
+            await self._send_proactive_segment(event, seg_chain, index, total)
 
-        # --- 3. 分段前清理 ---
-        if split_mode == "simple":
-            for comp in result.chain:
-                if isinstance(comp, Plain) and comp.text:
-                    for item in self._get_cfg("clean_before_items", []):
-                        if item:
-                            comp.text = comp.text.replace(item, "")
-        else:
-            regex = self._get_cfg("clean_before_regex", "")
-            if regex:
-                for comp in result.chain:
-                    if isinstance(comp, Plain) and comp.text:
-                        comp.text = re.sub(regex, "", comp.text, flags=re.DOTALL)
+        try:
+            if prepared is None:
+                prepared = self._prepare_output(result.chain)
+            await self._dispatch_prepared(event, result, prepared, deliver, is_proactive)
+        except BaseException as error:
+            result.chain.clear()
+            # Cancel/interrupt, failed preparation, and uncertain delivery must
+            # not leak the original chain via the framework or an active retry.
+            if isinstance(error, Exception) and prepared is not None and not delivery_attempted:
+                logger.warning("[Splitter] 分段准备失败，改为清洗后整条发送", exc_info=True)
+                result.chain[:] = prepared.unsplit()
+                return
+            raise
 
-        # 零宽空格脱敏处理
-        for comp in result.chain:
-            if isinstance(comp, Plain) and comp.text:
-                comp.text = comp.text.replace("\u200b \u200b", "__ZWSP_DOUBLE__").replace("\u200b", "__ZWSP_SINGLE__")
+    async def _dispatch_prepared(self, event, result, prepared, deliver, is_proactive):
+        if not prepared.should_split:
+            result.chain[:] = prepared.unsplit()
+            return
+        split_mode = prepared.mode
+
+        # Splitter-only masking must never reach a passthrough or the caller's chain.
+        split_chain = transform_plain(
+            prepared.chain,
+            lambda text: text.replace("\u200b \u200b", "__ZWSP_DOUBLE__").replace("\u200b", "__ZWSP_SINGLE__"),
+        )
 
         # --- 4. 构建分段正则 ---
         if split_mode == "simple":
@@ -434,9 +502,9 @@ class MessageSplitterPlugin(Star):
             max_segs = passive_limit
         ideal_length = 0
         if self._get_cfg("balanced_split_mode", False) and max_segs > 0:
-            text_weight = sum(len(c.text.replace(" ", "")) for c in result.chain if isinstance(c, Plain))
+            text_weight = sum(len(c.text.replace(" ", "")) for c in prepared.chain if isinstance(c, Plain))
             solo_count = sum(
-                1 for c in result.chain
+                1 for c in prepared.chain
                 if not isinstance(c, (Plain, Reply))
                 and strategies.get(type(c).__name__.lower(), "default") == "单独"
             )
@@ -447,17 +515,22 @@ class MessageSplitterPlugin(Star):
                     self._get_cfg("min_segment_length", 10),
                 )
 
-        segments = split_chain_smart(
-            result.chain,
-            split_pattern,
-            self._get_cfg("enable_smart_split", True),
-            strategies,
-            self._get_cfg("enable_reply", True),
-            self._get_cfg("enable_smart_reply", False),
-            self._get_cfg,
-            ideal_length,
-            no_split_around,
-        )
+        try:
+            segments = split_chain_smart(
+                split_chain,
+                split_pattern,
+                self._get_cfg("enable_smart_split", True),
+                strategies,
+                self._get_cfg("enable_reply", True),
+                self._get_cfg("enable_smart_reply", False),
+                self._get_cfg,
+                ideal_length,
+                no_split_around,
+            )
+        except re.error:
+            logger.warning("[Splitter] 无效的 split_regex，改为清洗后整条发送")
+            result.chain[:] = prepared.unsplit()
+            return
 
         # 强制分段上限控制
         if max_segs > 0 and len(segments) > max_segs:
@@ -488,7 +561,7 @@ class MessageSplitterPlugin(Star):
         #   情形 A：TTS 插件已提前将文本转为 Record 组件写入 chain
         #   情形 B：框架内置 TTS 已启用，会在分段发送时将 Plain 转为 Record
         # 主动发送场景没有真实 event 会话，框架内置 TTS 无法判定，因此跳过情形 B。
-        plugin_has_voice = chain_has_voice(result.chain)
+        plugin_has_voice = chain_has_voice(prepared.chain)
         framework_will_tts = (
             False if is_proactive
             else await will_use_framework_tts(self.context, event, self._get_cfg("enable_tts_for_segments", True))
@@ -509,7 +582,7 @@ class MessageSplitterPlugin(Star):
         # --- 7. 后处理（清理/还原零宽空格）---
         at_strategy = strategies.get("at", "跟随下段")
         at_needs_proc = at_strategy in ["接下文", "跟随下段", "嵌入"] and any(
-            type(c).__name__.lower() == "at" for c in result.chain
+            type(c).__name__.lower() == "at" for c in prepared.chain
         )
 
         for seg in segments:
@@ -521,14 +594,12 @@ class MessageSplitterPlugin(Star):
                         comp.text.replace("__ZWSP_DOUBLE__", "\u200b \u200b")
                         .replace("__ZWSP_SINGLE__", "\u200b")
                     )
-                    if split_mode == "simple":
-                        for item in self._get_cfg("clean_after_items", []):
-                            if item:
-                                comp.text = comp.text.replace(item, "")
-                    else:
-                        regex = self._get_cfg("clean_after_regex", "")
-                        if regex:
-                            comp.text = re.sub(regex, "", comp.text, flags=re.DOTALL)
+            seg[:] = prepared.finish(seg)
+
+        segments = [seg for seg in segments if has_payload(seg)]
+        if not segments:
+            result.chain.clear()
+            return
 
         # --- 单段快速路径 ---
         if len(segments) <= 1 and not at_needs_proc:
@@ -540,7 +611,7 @@ class MessageSplitterPlugin(Star):
             if chain_has_voice(final):
                 final = remove_reply_components(final)
             if is_proactive:
-                await self._send_proactive_segment(event, final, 1, 1)
+                await deliver(final, 1, 1)
                 result.chain.clear()
             else:
                 # 被动发送：对单段做 TTS 预处理，若产生语音则自行发出，
@@ -551,7 +622,7 @@ class MessageSplitterPlugin(Star):
                 if chain_has_voice(tts_final):
                     tts_final = remove_reply_components(tts_final)
                     self._log_segment(1, 1, tts_final, "分段发送(TTS)")
-                    await self._send_proactive_segment(event, tts_final, 1, 1)
+                    await deliver(tts_final, 1, 1)
                     result.chain.clear()
                 else:
                     result.chain.clear()
@@ -563,8 +634,7 @@ class MessageSplitterPlugin(Star):
             seg_chain = segments[i]
             if i > 0 and enable_smart and not effective_enable_reply:
                 seg_chain = remove_reply_components(seg_chain)
-            text_content = "".join([c.text for c in seg_chain if isinstance(c, Plain)])
-            if not text_content.strip(" \t\r\n\u200b") and not any(not isinstance(c, Plain) for c in seg_chain):
+            if not has_payload(seg_chain):
                 continue
 
             next_text = "".join([c.text for c in segments[i + 1] if isinstance(c, Plain)])
@@ -581,10 +651,14 @@ class MessageSplitterPlugin(Star):
                 if chain_has_voice(seg_chain):
                     seg_chain = remove_reply_components(seg_chain)
                 self._log_segment(i + 1, len(segments), seg_chain, "主动发送" if is_proactive else "分段发送")
-                await self._send_proactive_segment(event, seg_chain, i + 1, len(segments))
+                await deliver(seg_chain, i + 1, len(segments))
                 await asyncio.sleep(delay)
             except Exception as e:
                 logger.error(f"[Splitter] 发送失败: {e}")
+                if is_proactive:
+                    # The caller must not record an incomplete proactive chain
+                    # as delivered. Do not replay or send further segments.
+                    raise
 
         if enable_smart and source_id:
             mark_bot_reply(self._message_queues, self._last_smart_reply_mark, event, source_id)
@@ -600,7 +674,7 @@ class MessageSplitterPlugin(Star):
 
         if is_proactive:
             self._log_segment(len(segments), len(segments), last_seg, "主动发送")
-            await self._send_proactive_segment(event, last_seg, len(segments), len(segments))
+            await deliver(last_seg, len(segments), len(segments))
             result.chain.clear()
         else:
             # 被动发送：对最后一段做 TTS 预处理，若产生语音则自行发出，
@@ -611,7 +685,7 @@ class MessageSplitterPlugin(Star):
             if chain_has_voice(tts_last_seg):
                 tts_last_seg = remove_reply_components(tts_last_seg)
                 self._log_segment(len(segments), len(segments), tts_last_seg, "分段发送(TTS)")
-                await self._send_proactive_segment(event, tts_last_seg, len(segments), len(segments))
+                await deliver(tts_last_seg, len(segments), len(segments))
                 result.chain.clear()
             else:
                 result.chain.clear()
