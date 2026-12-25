@@ -1,11 +1,12 @@
 import json
+from importlib.util import find_spec
 import os
 import sys
 import unittest
 from unittest.mock import MagicMock
 
 # 模拟 astrbot.api.logger 依赖以允许独立单元测试运行
-if "astrbot.api" not in sys.modules:
+if "astrbot" not in sys.modules and find_spec("astrbot") is None:
     mock_api = MagicMock()
     mock_api.logger = MagicMock()
     sys.modules["astrbot"] = MagicMock()

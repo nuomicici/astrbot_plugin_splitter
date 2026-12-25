@@ -32,16 +32,18 @@ def unescape_replace_str(s: str) -> str:
     return s.replace("\\n", "\n").replace("\\t", "\t").replace("\\s", " ")
 
 
+def compile_replace_rules(rules):
+    """Build a longest-first, simultaneous literal replacer once for a message."""
+    mapping = dict(rules)
+    if not mapping:
+        return None
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True)))
+    return lambda text: pattern.sub(lambda match: mapping[match[0]], text)
+
+
 def apply_replace_rules(text: str, rules: list) -> str:
-    """同时应用所有替换规则，避免顺序执行导致的交叉覆盖。"""
-    if not rules:
-        return text
-    sorted_rules = sorted(rules, key=lambda r: len(r[0]), reverse=True)
-    find_to_replace = {r[0]: r[1] for r in sorted_rules}
-    pattern = "|".join(re.escape(r[0]) for r in sorted_rules)
-    if not pattern:
-        return text
-    return re.sub(pattern, lambda m: find_to_replace[m.group()], text)
+    replacer = compile_replace_rules(rules)
+    return replacer(text) if replacer else text
 
 
 def calculate_delay(cfg_getter, text: str) -> float:

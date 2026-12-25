@@ -1,13 +1,23 @@
 # splitter/proactive.py
 # 主动发送拦截：monkey-patch Context.send_message，构造合成事件与结果
+from copy import copy
 from typing import TYPE_CHECKING
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
-from astrbot.api.message_components import Plain
 
 if TYPE_CHECKING:
     pass
+
+
+def _passthrough(message_chain, final):
+    if not final:
+        return True  # cleaned away; no original send
+    if len(final) == len(message_chain.chain) and all(a is b for a, b in zip(final, message_chain.chain)):
+        return False  # unchanged; keep the original envelope
+    out = copy(message_chain)  # preserve Markdown/T2I/type and adapter metadata
+    out.chain = final
+    return out
 
 
 def install_send_message_patch(plugin) -> None:
@@ -45,12 +55,13 @@ def install_send_message_patch(plugin) -> None:
             owner = getattr(ctx, "_splitter_send_owner", None)
         if owner is None or owner._proactive_inhibit.get():
             return await original(session, message_chain)
-        try:
-            handled = await handle_proactive_send(owner, session, message_chain)
-            if handled:
-                return True
-        except Exception:
-            logger.error("[Splitter] 主动发送分段失败，回退原发送", exc_info=True)
+        # handle_proactive_send owns all safe pre-delivery fallbacks. Errors
+        # that escape it must not cause the original unclean message to replay.
+        handled = await handle_proactive_send(owner, session, message_chain)
+        if handled is True:
+            return True
+        if handled is not False:
+            message_chain = handled
         return await original(session, message_chain)
 
     ctx._splitter_send_wrapper = patched_send_message
@@ -73,8 +84,8 @@ def uninstall_send_message_patch(plugin) -> None:
                 delattr(ctx, attr)
 
 
-async def handle_proactive_send(plugin, session, message_chain) -> bool:
-    """处理主动发送的消息。返回 True 表示已处理，False 表示交回原发送逻辑。"""
+async def handle_proactive_send(plugin, session, message_chain):
+    """True=consumed, False=unchanged passthrough, otherwise pass the cleaned envelope."""
     if message_chain is None:
         return False
     chain = getattr(message_chain, "chain", None)
@@ -96,27 +107,26 @@ async def handle_proactive_send(plugin, session, message_chain) -> bool:
     if split_scope == "llm_only":
         return False
 
-    total_text_len = sum(len(c.text) for c in chain if isinstance(c, Plain))
-    max_len_no_split = plugin._get_cfg("max_length_no_split", 0)
-    if max_len_no_split > 0 and total_text_len < max_len_no_split:
-        return False
-    max_len_disable = plugin._get_cfg("max_length_to_disable", 0)
-    if max_len_disable > 0 and total_text_len > max_len_disable:
-        return False
-
-    syn_event = build_synthetic_event(session)
-    if syn_event is None:
-        return False
-    syn_result = build_synthetic_result(message_chain)
+    prepared = plugin._prepare_output(chain)
+    if not prepared.should_split:
+        return _passthrough(message_chain, prepared.unsplit())
 
     try:
-        from .reply import get_conversation_key
-    except ImportError:
-        from splitter.reply import get_conversation_key
-    conv_key = get_conversation_key(syn_event)
-    lock = plugin._get_processing_lock(conv_key)
+        syn_event = build_synthetic_event(session)
+        if syn_event is not None:
+            syn_result = build_synthetic_result(message_chain)
+            lock = plugin._get_processing_lock(plugin._get_conversation_key(syn_event))
+    except Exception:
+        logger.warning("[Splitter] 主动分段准备失败，转为清洗后整条发送", exc_info=True)
+        syn_event = None
+    if syn_event is None:
+        return _passthrough(message_chain, prepared.unsplit())
+    # Once the dispatcher owns this response, it alone decides whether a
+    # pre-delivery fallback is safe. Never retry the original on its errors.
     async with lock:
-        await plugin._do_split_and_send(syn_event, syn_result, is_proactive=True)
+        await plugin._do_split_and_send(syn_event, syn_result, is_proactive=True, prepared=prepared)
+    if syn_result.chain:
+        return _passthrough(message_chain, syn_result.chain)
     return True
 
 
